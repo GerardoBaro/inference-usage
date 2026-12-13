@@ -8,6 +8,10 @@ pub struct Row {
     pub metric: String,
     pub value: String,
     pub detail: String,
+    /// Prepaid USD balance for this row, when the metric is a balance
+    /// denominated in USD (used by `--total`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usd: Option<f64>,
 }
 
 impl Row {
@@ -22,7 +26,14 @@ impl Row {
             metric: metric.into(),
             value: value.into(),
             detail: detail.into(),
+            usd: None,
         }
+    }
+
+    /// Builder-style: attach a prepaid USD amount to this row.
+    pub fn with_usd(mut self, v: f64) -> Self {
+        self.usd = Some(v);
+        self
     }
 
     pub fn err(provider: impl Into<String>, error: impl Into<String>) -> Self {
@@ -31,6 +42,7 @@ impl Row {
             metric: "error".into(),
             value: "—".into(),
             detail: error.into(),
+            usd: None,
         }
     }
 
@@ -44,6 +56,7 @@ impl Row {
             metric: metric.into(),
             value: "n/a".into(),
             detail: detail.into(),
+            usd: None,
         }
     }
 }
@@ -150,12 +163,15 @@ pub async fn openrouter() -> ProviderResult {
                 let used = data["total_usage"].as_f64();
                 match (total, used) {
                     (Some(t), Some(u)) => {
-                        rows.push(Row::ok(
-                            P,
-                            "balance",
-                            fmt_usd(t - u),
-                            format!("{} purchased − {} used", fmt_usd(t), fmt_usd(u)),
-                        ));
+                        rows.push(
+                            Row::ok(
+                                P,
+                                "balance",
+                                fmt_usd(t - u),
+                                format!("{} purchased − {} used", fmt_usd(t), fmt_usd(u)),
+                            )
+                            .with_usd(t - u),
+                        );
                         rows.push(Row::ok(
                             P,
                             "total usage",
@@ -256,12 +272,16 @@ pub async fn ollama_cloud() -> ProviderResult {
                 ));
             }
             if let Some(p) = json.get("purchased") {
-                rows.push(Row::ok(
-                    P,
-                    "purchased balance",
-                    fmt_usd(p["balance_usd"].as_f64().unwrap_or(0.0)),
-                    "pay-as-you-go credits",
-                ));
+                let purchased = p["balance_usd"].as_f64().unwrap_or(0.0);
+                rows.push(
+                    Row::ok(
+                        P,
+                        "purchased balance",
+                        fmt_usd(purchased),
+                        "pay-as-you-go credits",
+                    )
+                    .with_usd(purchased),
+                );
             }
         }
         Err(e) => rows.push(Row::err(P, format!("balance endpoint: {e}"))),
@@ -469,7 +489,7 @@ fn parse_zen_billing(p: &'static str, json: &Value) -> ProviderResult {
             if let Some(a) = available {
                 detail.push_str(&format!(" · available {}", fmt_micro_cents(a)));
             }
-            vec![Row::ok(p, "balance", fmt_micro_cents(b), detail)]
+            vec![Row::ok(p, "balance", fmt_micro_cents(b), detail).with_usd(b / 100_000_000.0)]
         }
         None => vec![Row::err(p, format!("unrecognized billing payload: {json}"))],
     }
@@ -514,12 +534,18 @@ fn parse_deepseek_balance(p: &'static str, json: &Value) -> ProviderResult {
             .get("topped_up_balance")
             .and_then(Value::as_str)
             .unwrap_or("0");
-        rows.push(Row::ok(
+        let mut row = Row::ok(
             p,
             "balance",
             format!("{currency} {total}"),
             format!("granted {currency} {granted} · topped up {currency} {topped_up}"),
-        ));
+        );
+        if currency == "USD" {
+            if let Ok(v) = total.parse::<f64>() {
+                row = row.with_usd(v);
+            }
+        }
+        rows.push(row);
     }
     if rows.is_empty() {
         rows.push(Row::err(
@@ -586,6 +612,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn with_usd_sets_amount_and_defaults_to_none() {
+        let row = Row::ok("P", "balance", "$1.50", "prepaid").with_usd(1.5);
+        assert_eq!(row.usd, Some(1.5));
+        // Constructors default to None.
+        assert_eq!(Row::ok("P", "m", "v", "d").usd, None);
+        assert_eq!(Row::err("P", "boom").usd, None);
+        assert_eq!(Row::note("P", "status", "set X to enable").usd, None);
+    }
+
+    #[test]
     fn deepseek_balance_cny() {
         let json: Value = serde_json::from_str(
             r#"{"is_available": true, "balance_infos": [{"currency": "CNY", "total_balance": "110.00", "granted_balance": "10.00", "topped_up_balance": "100.00"}]}"#,
@@ -596,6 +632,7 @@ mod tests {
         assert_eq!(rows[0].metric, "balance");
         assert_eq!(rows[0].value, "CNY 110.00");
         assert_eq!(rows[0].detail, "granted CNY 10.00 · topped up CNY 100.00");
+        assert_eq!(rows[0].usd, None);
         assert_eq!(rows[1].metric, "api key");
         assert_eq!(rows[1].value, "valid");
     }
@@ -609,6 +646,7 @@ mod tests {
         let rows = parse_deepseek_balance("DeepSeek", &json);
         assert_eq!(rows[0].value, "USD 14.23");
         assert_eq!(rows[0].detail, "granted USD 0.00 · topped up USD 14.23");
+        assert_eq!(rows[0].usd, Some(14.23));
     }
 
     #[test]
