@@ -475,6 +475,80 @@ fn parse_zen_billing(p: &'static str, json: &Value) -> ProviderResult {
     }
 }
 
+// ---------- DeepSeek (prepaid balance) ----------
+
+pub async fn deepseek() -> ProviderResult {
+    const P: &str = "DeepSeek";
+    let Some(key) = env_opt(&["DEEPSEEK_API_KEY"]) else {
+        return vec![Row::note(P, "status", "set DEEPSEEK_API_KEY to enable")];
+    };
+
+    match get_json("https://api.deepseek.com/user/balance", Some(&key), &[]).await {
+        Ok(json) => parse_deepseek_balance(P, &json),
+        Err(e) => vec![Row::err(P, format!("balance endpoint: {e}"))],
+    }
+}
+
+/// Parse the /user/balance payload. Amounts are strings and the currency comes
+/// from the payload (CNY or USD), so format them as "<currency> <amount>"
+/// rather than with the hardcoded-$ fmt_usd helper.
+fn parse_deepseek_balance(p: &'static str, json: &Value) -> ProviderResult {
+    let Some(infos) = json.get("balance_infos").and_then(Value::as_array) else {
+        return vec![Row::err(p, format!("unexpected balance payload: {json}"))];
+    };
+
+    let mut rows = Vec::new();
+    for info in infos {
+        let (Some(currency), Some(total)) = (
+            info.get("currency").and_then(Value::as_str),
+            info.get("total_balance").and_then(Value::as_str),
+        ) else {
+            rows.push(Row::err(p, format!("unexpected balance entry: {info}")));
+            continue;
+        };
+        let granted = info
+            .get("granted_balance")
+            .and_then(Value::as_str)
+            .unwrap_or("0");
+        let topped_up = info
+            .get("topped_up_balance")
+            .and_then(Value::as_str)
+            .unwrap_or("0");
+        rows.push(Row::ok(
+            p,
+            "balance",
+            format!("{currency} {total}"),
+            format!("granted {currency} {granted} · topped up {currency} {topped_up}"),
+        ));
+    }
+    if rows.is_empty() {
+        rows.push(Row::err(
+            p,
+            format!("no balance entries in payload: {json}"),
+        ));
+    }
+
+    if json
+        .get("is_available")
+        .and_then(Value::as_bool)
+        .map(|a| !a)
+        .unwrap_or(false)
+    {
+        rows.push(Row::note(
+            p,
+            "availability",
+            "account has no available balance",
+        ));
+    }
+    rows.push(Row::ok(
+        p,
+        "api key",
+        "valid",
+        "authenticated against api.deepseek.com",
+    ));
+    rows
+}
+
 // ---------- Cerebras ----------
 
 pub async fn cerebras() -> ProviderResult {
@@ -504,5 +578,59 @@ pub async fn cerebras() -> ProviderResult {
             ),
         ],
         Err(e) => vec![Row::err(P, format!("auth check failed: {e}"))],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deepseek_balance_cny() {
+        let json: Value = serde_json::from_str(
+            r#"{"is_available": true, "balance_infos": [{"currency": "CNY", "total_balance": "110.00", "granted_balance": "10.00", "topped_up_balance": "100.00"}]}"#,
+        )
+        .unwrap();
+        let rows = parse_deepseek_balance("DeepSeek", &json);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].metric, "balance");
+        assert_eq!(rows[0].value, "CNY 110.00");
+        assert_eq!(rows[0].detail, "granted CNY 10.00 · topped up CNY 100.00");
+        assert_eq!(rows[1].metric, "api key");
+        assert_eq!(rows[1].value, "valid");
+    }
+
+    #[test]
+    fn deepseek_balance_usd() {
+        let json: Value = serde_json::from_str(
+            r#"{"is_available": true, "balance_infos": [{"currency": "USD", "total_balance": "14.23", "granted_balance": "0.00", "topped_up_balance": "14.23"}]}"#,
+        )
+        .unwrap();
+        let rows = parse_deepseek_balance("DeepSeek", &json);
+        assert_eq!(rows[0].value, "USD 14.23");
+        assert_eq!(rows[0].detail, "granted USD 0.00 · topped up USD 14.23");
+    }
+
+    #[test]
+    fn deepseek_balance_unavailable() {
+        let json: Value = serde_json::from_str(
+            r#"{"is_available": false, "balance_infos": [{"currency": "CNY", "total_balance": "0.00", "granted_balance": "0.00", "topped_up_balance": "0.00"}]}"#,
+        )
+        .unwrap();
+        let rows = parse_deepseek_balance("DeepSeek", &json);
+        assert!(
+            rows.iter()
+                .any(|r| r.metric == "availability" && r.value == "n/a"),
+            "expected an availability note when is_available is false"
+        );
+    }
+
+    #[test]
+    fn deepseek_balance_missing_infos_errors() {
+        let json: Value = serde_json::from_str(r#"{"is_available": true}"#).unwrap();
+        let rows = parse_deepseek_balance("DeepSeek", &json);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].metric, "error");
+        assert!(rows[0].detail.contains("unexpected balance payload"));
     }
 }
