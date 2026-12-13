@@ -35,14 +35,36 @@ GitHub release tag.
 inference-usage              # table of all configured providers
 inference-usage --json       # machine-readable output
 inference-usage --only ollama,opencode-go
+inference-usage --total      # append a summed USD balance line after the table
+inference-usage --all        # also show "set X to enable" hint rows for unconfigured providers
+inference-usage --no-color   # plain table without ANSI colors
 inference-usage list         # all providers (built-ins + custom) and their status
 inference-usage test deepseek   # run a single provider
 inference-usage remove groq     # remove a custom provider (or a built-in's stored credentials)
 ```
 
+By default the table hides the hint rows for providers without credentials
+(e.g. `set OPENROUTER_API_KEY to enable`); `--all` shows them. In table mode
+error values are colored red and note values yellow; colors are disabled by
+`--no-color`, by setting the `NO_COLOR` environment variable to any non-empty
+value, or automatically when stdout is not a terminal.
+
+`--total` sums the prepaid USD balances (OpenRouter account balance, Ollama
+Cloud purchased balance, OpenCode Zen balance, and DeepSeek balances denominated
+in USD) and prints `Total balance: $X.XX across N provider(s)` after the table
+(`no USD balances to total` if none apply). The line is skipped in `--json`
+mode.
+
 Credentials come from the environment; a `.env` file in the current directory is
 loaded automatically (and is git-ignored). Copy `.env.example` and fill it in.
 Exit code is `1` if any provider errored, `0` otherwise.
+
+### JSON output
+
+`--json` prints a plain array of rows (`provider`, `metric`, `value`,
+`detail`). Balance rows additionally carry an optional numeric `usd` field —
+the prepaid balance in USD (e.g. `14.23`); it is omitted for rows without a
+USD amount.
 
 ## Adding providers
 
