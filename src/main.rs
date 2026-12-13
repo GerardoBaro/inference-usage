@@ -210,16 +210,11 @@ async fn fetch_and_render(style: &ReportStyle, selected: Vec<(String, ProviderFu
     let mut threshold_exceeded = false;
     if let Some(threshold) = style.warn {
         for row in &rows {
-            if let Some(pct) = percent_used(&row.value) {
+            if let Some(pct) = row.percent {
                 if pct >= threshold {
-                    // Print the percentage as it appears in the row value.
-                    let shown = row.value.split('%').next().unwrap_or_default();
                     eprintln!(
-                        "warning: {} {} at {}% used (threshold {}%)",
-                        row.provider,
-                        row.metric,
-                        shown.trim(),
-                        threshold
+                        "warning: {} {} at {pct:.1}% used (threshold {threshold}%)",
+                        row.provider, row.metric
                     );
                     threshold_exceeded = true;
                 }
@@ -378,45 +373,56 @@ mod tests {
     }
 }
 
-/// Parses the leading percentage of a row value such as `42% used` or
-/// `87.5% used`. Returns `None` when the value does not start with a number
-/// followed by `%` (e.g. `unlimited`, `$3.00`, `n/a`, `—`).
-fn percent_used(value: &str) -> Option<f64> {
-    let (number, _) = value.split_once('%')?;
-    number.trim().parse().ok()
-}
-
 #[cfg(test)]
 mod warn_tests {
     use super::*;
 
-    #[test]
-    fn parses_integer_percent() {
-        assert_eq!(percent_used("42% used"), Some(42.0));
-        assert_eq!(percent_used("25% used"), Some(25.0));
+    /// A style with all fields explicit; `warn` is the threshold under test.
+    fn style(warn: Option<f64>) -> ReportStyle {
+        ReportStyle {
+            json: true,
+            show_hints: true,
+            total: false,
+            color: false,
+            warn,
+        }
     }
 
-    #[test]
-    fn parses_decimal_percent() {
-        assert_eq!(percent_used("87.5% used"), Some(87.5));
+    /// A stub provider returning fixed rows; the future completes instantly.
+    fn stub(name: &str, rows: providers::ProviderResult) -> (String, ProviderFuture) {
+        (name.to_string(), Box::pin(async { rows }))
     }
 
-    #[test]
-    fn parses_bare_percent() {
-        assert_eq!(percent_used("100%"), Some(100.0));
+    #[tokio::test]
+    async fn percent_at_or_above_threshold_exits_2() {
+        let selected = vec![stub(
+            "fake",
+            vec![providers::Row::ok("Fake", "key limit", "$0.00", "").with_percent(99.0)],
+        )];
+        let code = fetch_and_render(&style(Some(80.0)), selected).await;
+        assert_eq!(code, 2);
     }
 
-    #[test]
-    fn rejects_values_without_percent() {
-        assert_eq!(percent_used("unlimited"), None);
-        assert_eq!(percent_used("$3.00"), None);
-        assert_eq!(percent_used("n/a"), None);
-        assert_eq!(percent_used("—"), None);
+    #[tokio::test]
+    async fn error_row_beats_threshold() {
+        let selected = vec![stub(
+            "fake",
+            vec![
+                providers::Row::err("Fake", "boom"),
+                providers::Row::ok("Fake", "window", "99% used", "").with_percent(99.0),
+            ],
+        )];
+        let code = fetch_and_render(&style(Some(80.0)), selected).await;
+        assert_eq!(code, 1);
     }
 
-    #[test]
-    fn rejects_non_numeric_before_percent() {
-        assert_eq!(percent_used("abc% used"), None);
-        assert_eq!(percent_used("% used"), None);
+    #[tokio::test]
+    async fn percent_below_threshold_exits_0() {
+        let selected = vec![stub(
+            "fake",
+            vec![providers::Row::ok("Fake", "window", "42% used", "").with_percent(42.0)],
+        )];
+        let code = fetch_and_render(&style(Some(80.0)), selected).await;
+        assert_eq!(code, 0);
     }
 }
