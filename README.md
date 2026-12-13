@@ -39,9 +39,10 @@ usage/billing metrics stay hardcoded per provider.
 inference-usage add          # interactive wizard
 ```
 
-It asks for a provider id (used with `--only`), a display name, the env var that
-holds the API key, and the URL to GET with `Authorization: Bearer <key>` (any
-2xx means the key is valid). The entry is saved to the user config:
+It asks for a provider id (used with `--only`), a display name, the API key and
+the URL to GET with `Authorization: Bearer <key>` (any 2xx means the key is
+valid). The key is typed with input hidden and stored in the user config with
+`0600` permissions:
 
 `$XDG_CONFIG_HOME/inference-usage/providers.toml` (default `~/.config/inference-usage/providers.toml`)
 
@@ -49,12 +50,18 @@ holds the API key, and the URL to GET with `Authorization: Bearer <key>` (any
 [[provider]]
 name = "groq"
 label = "Groq"
-key_env = "GROQ_API_KEY"
+api_key = "gsk_..."                       # stored secret (file is chmod 600)
 check_url = "https://api.groq.com/openai/v1/models"
 ```
 
-The API key itself is never stored — only the env var name. A non-interactive
-form is available for scripts, and `--force` overwrites an existing entry:
+Alternatively, leave the key prompt empty and give the name of an environment
+variable instead (`key_env = "GROQ_API_KEY"`); nothing secret is written to
+disk. When both are set, the environment variable wins. The config file may
+contain a plaintext key — treat it like a `.env` file (it is not created by or
+committed to this repository).
+
+A non-interactive form is available for scripts (env-var-based; `--force`
+overwrites an existing entry):
 
 ```sh
 inference-usage add --name groq --key-env GROQ_API_KEY \
