@@ -38,9 +38,20 @@ inference-usage --only ollama,opencode-go
 inference-usage --total      # append a summed USD balance line after the table
 inference-usage --all        # also show "set X to enable" hint rows for unconfigured providers
 inference-usage --no-color   # plain table without ANSI colors
+inference-usage --warn 80    # monitor mode: exit 2 if any window is at/above 80%
 inference-usage list         # all providers (built-ins + custom) and their status
 inference-usage test deepseek   # run a single provider
 inference-usage remove groq     # remove a custom provider (or a built-in's stored credentials)
+```
+
+`--warn <PCT>` turns the CLI into a monitor for cron/scripts: when any usage
+window is at or above the threshold it prints
+`warning: <provider> <metric> at <pct>% used (threshold <PCT>%)` to **stderr**
+and exits with code `2` — stdout stays clean, so it composes with `--json`:
+
+```sh
+# cron-friendly: alert when OpenCode Go crosses 80% usage
+inference-usage --warn 80 --only opencode-go || notify…
 ```
 
 By default the table hides the hint rows for providers without credentials
@@ -57,7 +68,16 @@ mode.
 
 Credentials come from the environment; a `.env` file in the current directory is
 loaded automatically (and is git-ignored). Copy `.env.example` and fill it in.
-Exit code is `1` if any provider errored, `0` otherwise.
+
+### Exit codes
+
+| Exit code | Meaning |
+|---|---|
+| `0` | ok |
+| `1` | a provider errored |
+| `2` | threshold exceeded (`--warn`) |
+
+If a provider errored *and* the threshold was exceeded, `1` wins.
 
 ### JSON output
 
