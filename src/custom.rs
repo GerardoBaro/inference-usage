@@ -438,11 +438,7 @@ fn collect(args: AddArgs, non_interactive: bool) -> Result<AddOutcome, String> {
         }));
     }
 
-    println!("== Add a provider or its credentials ==\n");
-    println!("Built-in provider name (openrouter, ollama, opencode-go, opencode-zen, cerebras):");
-    println!("  → store its keys in the config file.");
-    println!("Any other name:");
-    println!("  → add a custom health-check provider (one authenticated GET per run).\n");
+    println!("== Add a provider ==\n");
 
     let stdin = std::io::stdin();
     let mut lines = stdin.lock().lines();
@@ -456,18 +452,18 @@ fn collect(args: AddArgs, non_interactive: bool) -> Result<AddOutcome, String> {
         }
     };
 
+    match choose_provider(&mut input)? {
+        ProviderChoice::Builtin(id) => return builtin_credentials_flow(id, &mut input),
+        ProviderChoice::Custom => {}
+    }
+
     let name = loop {
-        let raw =
-            input("Provider id (e.g. groq, or a built-in: openrouter, ollama, cerebras, …): ")?;
+        let raw = input("Provider id (e.g. groq): ")?;
         match normalize_name(&raw) {
             Ok(n) => break n,
             Err(e) => println!("  ! {e}"),
         }
     };
-
-    if builtin_credential_vars(&name).is_some() {
-        return builtin_credentials_flow(&name, &mut input);
-    }
 
     if load().iter().any(|p| p.name == name) {
         let answer = input(&format!(
@@ -548,6 +544,87 @@ fn collect(args: AddArgs, non_interactive: bool) -> Result<AddOutcome, String> {
         api_key,
         check_url,
     }))
+}
+
+enum ProviderChoice {
+    Builtin(&'static str),
+    Custom,
+}
+
+const CUSTOM_LABEL: &str = "Custom provider (any other API)";
+
+fn builtin_label(id: &str) -> &'static str {
+    match id {
+        "openrouter" => "OpenRouter — credits, key limits, usage",
+        "ollama" => "Ollama Cloud — balance and 30-day usage",
+        "opencode-go" => "OpenCode Go — subscription window usage",
+        "opencode-zen" => "OpenCode Zen — prepaid balance",
+        "cerebras" => "Cerebras — key check only (no usage API)",
+        _ => "built-in provider",
+    }
+}
+
+fn builtin_configured(id: &str) -> bool {
+    builtin_credential_vars(id)
+        .map(|vars| {
+            vars.iter().any(|v| std::env::var_os(v).is_some()) || stored_credential(vars).is_some()
+        })
+        .unwrap_or(false)
+}
+
+fn configured_marker(id: &str) -> &'static str {
+    if builtin_configured(id) {
+        "  ✓ configured"
+    } else {
+        ""
+    }
+}
+
+/// Show the provider picker: arrow-key select on a terminal, numbered list
+/// on piped stdin.
+fn choose_provider(
+    input: &mut dyn FnMut(&str) -> Result<String, String>,
+) -> Result<ProviderChoice, String> {
+    let labels: Vec<String> = BUILTIN_NAMES
+        .iter()
+        .map(|id| format!("{}{}", builtin_label(id), configured_marker(id)))
+        .chain(std::iter::once(CUSTOM_LABEL.to_string()))
+        .collect();
+
+    let index = if std::io::stdin().is_terminal() {
+        dialoguer::Select::new()
+            .with_prompt("Which provider do you want to add?")
+            .items(&labels)
+            .default(0)
+            .interact_opt()
+            .map_err(|e| format!("selection failed: {e}"))?
+            .ok_or_else(|| "aborted".to_string())?
+    } else {
+        for (i, label) in labels.iter().enumerate() {
+            println!("  {}) {}", i + 1, label);
+        }
+        let raw = input("Choose a number or provider id: ")?
+            .trim()
+            .to_lowercase();
+        match raw.parse::<usize>() {
+            Ok(n) if n >= 1 && n <= labels.len() => n - 1,
+            _ => {
+                if let Some(id) = BUILTIN_NAMES.iter().find(|id| ***id == raw) {
+                    return Ok(ProviderChoice::Builtin(id));
+                }
+                if raw == "custom" || raw == "other" {
+                    return Ok(ProviderChoice::Custom);
+                }
+                return Err(format!("unrecognized choice `{raw}`"));
+            }
+        }
+    };
+
+    if index < BUILTIN_NAMES.len() {
+        Ok(ProviderChoice::Builtin(BUILTIN_NAMES[index]))
+    } else {
+        Ok(ProviderChoice::Custom)
+    }
 }
 
 /// Read a secret: hidden input on a terminal (rpassword), a plain line otherwise.

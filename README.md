@@ -29,21 +29,28 @@ Credentials come from the environment; a `.env` file in the current directory is
 loaded automatically (and is git-ignored). Copy `.env.example` and fill it in.
 Exit code is `1` if any provider errored, `0` otherwise.
 
-## Adding a custom provider
+## Adding providers
 
-`inference-usage add` adds a provider that is not built in. Custom providers are
-**health-check only**: one authenticated GET per run to verify the API key —
-usage/billing metrics stay hardcoded per provider.
+`inference-usage add` opens an interactive picker listing the preconfigured
+providers; use the arrow keys (or type a number on a non-interactive terminal)
+and press Enter. Entries marked `✓ configured` already have credentials (from
+an env var or the config file). The menu has two kinds of entries:
+
+- **Built-in providers** (OpenRouter, Ollama Cloud, OpenCode Go/Zen, Cerebras):
+  the wizard asks for their API keys (hidden input; Enter skips a key) and
+  stores them in the config file — see below.
+- **Custom provider**: a provider that is not built in. Custom providers are
+  **health-check only**: one authenticated GET per run to verify the API key —
+  usage/billing metrics stay hardcoded per provider.
 
 ```sh
-inference-usage add          # interactive wizard
+inference-usage add          # interactive picker
 ```
 
-It asks for a provider id (used with `--only`; a built-in name such as
-`openrouter` stores credentials for that built-in instead, see below), a display
-name, the API key and the URL to GET with `Authorization: Bearer <key>` (any
-2xx means the key is valid). The key is typed with input hidden and stored in
-the user config with `0600` permissions:
+For a custom provider it then asks for a provider id (used with `--only`), a
+display name, the API key (typed hidden) and the URL to GET with
+`Authorization: Bearer <key>` (any 2xx means the key is valid). Everything is
+stored in the user config with `0600` permissions:
 
 `$XDG_CONFIG_HOME/inference-usage/providers.toml` (default `~/.config/inference-usage/providers.toml`)
 
@@ -61,7 +68,7 @@ You can also use the wizard to store credentials for a **built-in** provider —
 no need to export env vars. Run:
 
 ```sh
-inference-usage add        # then type e.g. "openrouter"
+inference-usage add        # choose "OpenRouter" in the picker, then paste the key(s)
 ```
 
 and paste the requested keys (hidden input; press Enter to skip any of them).
