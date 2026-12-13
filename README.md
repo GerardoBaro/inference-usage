@@ -9,6 +9,7 @@ CLI that prints a snapshot of your inference consumption and limits across provi
 | OpenCode Go | 5h / weekly / monthly window % used + reset times | `OPENCODE_GO_API_KEY` or `OPENCODE_API_KEY` |
 | OpenCode Zen | prepaid balance (micro-cents → USD) | `OPENCODE_API_KEY` (bearer) or `OPENCODE_CONSOLE_COOKIE` |
 | Cerebras | API-key validity only — **no public usage/billing API** | `CEREBRAS_API_KEY` |
+| Custom (via `add`) | API-key validity only — one authenticated GET per run | env var you choose |
 
 ## Install
 
@@ -27,6 +28,41 @@ inference-usage --only ollama,opencode-go
 Credentials come from the environment; a `.env` file in the current directory is
 loaded automatically (and is git-ignored). Copy `.env.example` and fill it in.
 Exit code is `1` if any provider errored, `0` otherwise.
+
+## Adding a custom provider
+
+`inference-usage add` adds a provider that is not built in. Custom providers are
+**health-check only**: one authenticated GET per run to verify the API key —
+usage/billing metrics stay hardcoded per provider.
+
+```sh
+inference-usage add          # interactive wizard
+```
+
+It asks for a provider id (used with `--only`), a display name, the env var that
+holds the API key, and the URL to GET with `Authorization: Bearer <key>` (any
+2xx means the key is valid). The entry is saved to the user config:
+
+`$XDG_CONFIG_HOME/inference-usage/providers.toml` (default `~/.config/inference-usage/providers.toml`)
+
+```toml
+[[provider]]
+name = "groq"
+label = "Groq"
+key_env = "GROQ_API_KEY"
+check_url = "https://api.groq.com/openai/v1/models"
+```
+
+The API key itself is never stored — only the env var name. A non-interactive
+form is available for scripts, and `--force` overwrites an existing entry:
+
+```sh
+inference-usage add --name groq --key-env GROQ_API_KEY \
+  --check-url https://api.groq.com/openai/v1/models [--label Groq] [--force]
+```
+
+Custom providers appear in the report like the built-ins, including with
+`--only groq`, and can be removed by editing `providers.toml`.
 
 ## Notes and caveats
 
