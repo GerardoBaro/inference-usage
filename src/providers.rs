@@ -12,6 +12,10 @@ pub struct Row {
     /// denominated in USD (used by `--total`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usd: Option<f64>,
+    /// Fraction of a limit/allowance already consumed, 0.0–100.0, for rows
+    /// that report one (used by `--warn`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub percent: Option<f64>,
 }
 
 impl Row {
@@ -27,12 +31,20 @@ impl Row {
             value: value.into(),
             detail: detail.into(),
             usd: None,
+            percent: None,
         }
     }
 
     /// Builder-style: attach a prepaid USD amount to this row.
     pub fn with_usd(mut self, v: f64) -> Self {
         self.usd = Some(v);
+        self
+    }
+
+    /// Builder-style: attach the used fraction of a limit (0.0–100.0) to
+    /// this row.
+    pub fn with_percent(mut self, v: f64) -> Self {
+        self.percent = Some(v);
         self
     }
 
@@ -43,6 +55,7 @@ impl Row {
             value: "—".into(),
             detail: error.into(),
             usd: None,
+            percent: None,
         }
     }
 
@@ -57,6 +70,7 @@ impl Row {
             value: "n/a".into(),
             detail: detail.into(),
             usd: None,
+            percent: None,
         }
     }
 }
@@ -204,7 +218,7 @@ pub async fn openrouter() -> ProviderResult {
                 let d = &json["data"];
                 if let Some(limit) = d["limit"].as_f64() {
                     let remaining = d["limit_remaining"].as_f64().unwrap_or(limit);
-                    rows.push(Row::ok(
+                    let mut row = Row::ok(
                         P,
                         "key limit",
                         fmt_usd(remaining),
@@ -213,7 +227,11 @@ pub async fn openrouter() -> ProviderResult {
                             fmt_usd(limit),
                             d["limit_reset"].as_str().unwrap_or("n/a")
                         ),
-                    ));
+                    );
+                    if limit > 0.0 {
+                        row = row.with_percent((limit - remaining) / limit * 100.0);
+                    }
+                    rows.push(row);
                 } else {
                     rows.push(Row::ok(
                         P,
@@ -264,12 +282,16 @@ pub async fn ollama_cloud() -> ProviderResult {
                 let bal = inc["balance_usd"].as_f64().unwrap_or(0.0);
                 let allow = inc["allowance_usd"].as_f64().unwrap_or(0.0);
                 let until = inc["period"]["until"].as_str().unwrap_or("?").to_string();
-                rows.push(Row::ok(
+                let mut row = Row::ok(
                     P,
                     "included balance",
                     format!("{} / {}", fmt_usd(bal), fmt_usd(allow)),
                     format!("resets {until}"),
-                ));
+                );
+                if allow > 0.0 {
+                    row = row.with_percent(((allow - bal) / allow * 100.0).max(0.0));
+                }
+                rows.push(row);
             }
             if let Some(p) = json.get("purchased") {
                 let purchased = p["balance_usd"].as_f64().unwrap_or(0.0);
@@ -369,12 +391,15 @@ fn parse_go_usage(p: &'static str, json: &Value) -> ProviderResult {
             .and_then(Value::as_str)
             .unwrap_or("?");
         match percent {
-            Some(pct) => rows.push(Row::ok(
-                p,
-                label,
-                format!("{pct:.0}% used"),
-                format!("resets {resets}"),
-            )),
+            Some(pct) => rows.push(
+                Row::ok(
+                    p,
+                    label,
+                    format!("{pct:.0}% used"),
+                    format!("resets {resets}"),
+                )
+                .with_percent(pct),
+            ),
             None => rows.push(Row::note(
                 p,
                 label,

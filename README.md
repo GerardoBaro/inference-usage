@@ -44,10 +44,14 @@ inference-usage test deepseek   # run a single provider
 inference-usage remove groq     # remove a custom provider (or a built-in's stored credentials)
 ```
 
-`--warn <PCT>` turns the CLI into a monitor for cron/scripts: when any usage
-window is at or above the threshold it prints
+`--warn <PCT>` turns the CLI into a monitor for cron/scripts: it watches
+every row that reports a used-fraction — OpenCode Go windows, OpenRouter
+per-key limits (when a limit is set) and the Ollama Cloud included allowance —
+and when one is at or above the threshold it prints
 `warning: <provider> <metric> at <pct>% used (threshold <PCT>%)` to **stderr**
-and exits with code `2` — stdout stays clean, so it composes with `--json`:
+and exits with code `2` — stdout stays clean, so it composes with `--json`
+(the JSON output carries an optional numeric `percent` field, alongside `usd`,
+on those rows):
 
 ```sh
 # cron-friendly: alert when OpenCode Go crosses 80% usage
@@ -84,7 +88,10 @@ If a provider errored *and* the threshold was exceeded, `1` wins.
 `--json` prints a plain array of rows (`provider`, `metric`, `value`,
 `detail`). Balance rows additionally carry an optional numeric `usd` field —
 the prepaid balance in USD (e.g. `14.23`); it is omitted for rows without a
-USD amount.
+USD amount. Rows that report a used-fraction (OpenCode Go windows, OpenRouter
+per-key limits, Ollama Cloud included allowance) carry an optional numeric
+`percent` field — the fraction of the limit already consumed (0.0–100.0),
+which is what `--warn` watches; it is omitted for rows without one.
 
 ## Adding providers
 
