@@ -4,7 +4,7 @@ use serde_json::Value;
 /// One row in the report: a single metric for a provider.
 #[derive(Debug, Clone, Serialize)]
 pub struct Row {
-    pub provider: &'static str,
+    pub provider: String,
     pub metric: String,
     pub value: String,
     pub detail: String,
@@ -12,22 +12,22 @@ pub struct Row {
 
 impl Row {
     pub fn ok(
-        provider: &'static str,
+        provider: impl Into<String>,
         metric: impl Into<String>,
         value: impl Into<String>,
         detail: impl Into<String>,
     ) -> Self {
         Self {
-            provider,
+            provider: provider.into(),
             metric: metric.into(),
             value: value.into(),
             detail: detail.into(),
         }
     }
 
-    pub fn err(provider: &'static str, error: impl Into<String>) -> Self {
+    pub fn err(provider: impl Into<String>, error: impl Into<String>) -> Self {
         Self {
-            provider,
+            provider: provider.into(),
             metric: "error".into(),
             value: "—".into(),
             detail: error.into(),
@@ -35,12 +35,12 @@ impl Row {
     }
 
     pub fn note(
-        provider: &'static str,
+        provider: impl Into<String>,
         metric: impl Into<String>,
         detail: impl Into<String>,
     ) -> Self {
         Self {
-            provider,
+            provider: provider.into(),
             metric: metric.into(),
             value: "n/a".into(),
             detail: detail.into(),
@@ -51,6 +51,24 @@ impl Row {
 pub type ProviderResult = Vec<Row>;
 
 const HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// GET `url` and return the HTTP status without parsing the body.
+/// Used by custom providers, whose endpoints may not return JSON.
+pub(crate) async fn http_status(
+    url: &str,
+    bearer: Option<&str>,
+    extra_headers: &[(&str, &str)],
+) -> Result<u16, String> {
+    let mut req = client().get(url);
+    if let Some(token) = bearer {
+        req = req.bearer_auth(token);
+    }
+    for (k, v) in extra_headers {
+        req = req.header(*k, *v);
+    }
+    let resp = req.send().await.map_err(|e| e.to_string())?;
+    Ok(resp.status().as_u16())
+}
 
 fn client() -> reqwest::Client {
     reqwest::Client::builder()
@@ -88,7 +106,7 @@ async fn get_json(
     serde_json::from_str(&body).map_err(|e| format!("invalid JSON: {e}"))
 }
 
-fn env_opt(names: &[&str]) -> Option<String> {
+pub(crate) fn env_opt(names: &[&str]) -> Option<String> {
     names
         .iter()
         .find_map(|n| std::env::var(n).ok().filter(|v| !v.trim().is_empty()))
