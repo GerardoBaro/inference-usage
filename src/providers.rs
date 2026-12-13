@@ -1,0 +1,487 @@
+use serde::Serialize;
+use serde_json::Value;
+
+/// One row in the report: a single metric for a provider.
+#[derive(Debug, Clone, Serialize)]
+pub struct Row {
+    pub provider: &'static str,
+    pub metric: String,
+    pub value: String,
+    pub detail: String,
+}
+
+impl Row {
+    pub fn ok(
+        provider: &'static str,
+        metric: impl Into<String>,
+        value: impl Into<String>,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            provider,
+            metric: metric.into(),
+            value: value.into(),
+            detail: detail.into(),
+        }
+    }
+
+    pub fn err(provider: &'static str, error: impl Into<String>) -> Self {
+        Self {
+            provider,
+            metric: "error".into(),
+            value: "—".into(),
+            detail: error.into(),
+        }
+    }
+
+    pub fn note(
+        provider: &'static str,
+        metric: impl Into<String>,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            provider,
+            metric: metric.into(),
+            value: "n/a".into(),
+            detail: detail.into(),
+        }
+    }
+}
+
+pub type ProviderResult = Vec<Row>;
+
+const HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+fn client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(HTTP_TIMEOUT)
+        .user_agent(concat!("inference-usage/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .expect("failed to build HTTP client")
+}
+
+async fn get_json(
+    url: &str,
+    bearer: Option<&str>,
+    extra_headers: &[(&str, &str)],
+) -> Result<Value, String> {
+    let mut req = client().get(url);
+    if let Some(token) = bearer {
+        req = req.bearer_auth(token);
+    }
+    for (k, v) in extra_headers {
+        req = req.header(*k, *v);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("request failed: {e}"))?;
+    let status = resp.status();
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| format!("failed to read body: {e}"))?;
+    if !status.is_success() {
+        let snippet: String = body.chars().take(200).collect();
+        return Err(format!("HTTP {status}: {snippet}"));
+    }
+    serde_json::from_str(&body).map_err(|e| format!("invalid JSON: {e}"))
+}
+
+fn env_opt(names: &[&str]) -> Option<String> {
+    names
+        .iter()
+        .find_map(|n| std::env::var(n).ok().filter(|v| !v.trim().is_empty()))
+}
+
+fn fmt_usd(v: f64) -> String {
+    format!("${v:.2}")
+}
+
+fn fmt_micro_cents(v: f64) -> String {
+    // OpenCode amounts are in micro-cents: 100_000_000 = $1
+    fmt_usd(v / 100_000_000.0)
+}
+
+// ---------- OpenRouter ----------
+
+pub async fn openrouter() -> ProviderResult {
+    const P: &str = "OpenRouter";
+    let key = env_opt(&["OPENROUTER_API_KEY"]);
+    let management_key = env_opt(&["OPENROUTER_MANAGEMENT_KEY"]);
+    if key.is_none() && management_key.is_none() {
+        return vec![Row::note(
+            P,
+            "status",
+            "set OPENROUTER_API_KEY (and optionally OPENROUTER_MANAGEMENT_KEY) to enable",
+        )];
+    }
+
+    let mut rows = Vec::new();
+
+    // Account-wide credits (requires a management key).
+    let has_mgmt = management_key.is_some();
+    if let Some(mgmt) = management_key.or_else(|| key.clone()) {
+        match get_json("https://openrouter.ai/api/v1/credits", Some(&mgmt), &[]).await {
+            Ok(json) => {
+                let data = &json["data"];
+                let total = data["total_credits"].as_f64();
+                let used = data["total_usage"].as_f64();
+                match (total, used) {
+                    (Some(t), Some(u)) => {
+                        rows.push(Row::ok(
+                            P,
+                            "balance",
+                            fmt_usd(t - u),
+                            format!("{} purchased − {} used", fmt_usd(t), fmt_usd(u)),
+                        ));
+                        rows.push(Row::ok(
+                            P,
+                            "total usage",
+                            fmt_usd(u),
+                            "account-wide, all time",
+                        ));
+                    }
+                    _ => rows.push(Row::err(P, format!("unexpected credits payload: {data}"))),
+                }
+            }
+            Err(e) => {
+                if has_mgmt {
+                    rows.push(Row::err(P, format!("credits endpoint: {e}")));
+                } else {
+                    // The key we tried was a regular key, which cannot read account credits.
+                    rows.push(Row::note(
+                        P,
+                        "credits",
+                        "requires a management key (set OPENROUTER_MANAGEMENT_KEY); skipping",
+                    ));
+                }
+            }
+        }
+    }
+
+    // Per-key usage and limit (works with any key).
+    if let Some(k) = key {
+        match get_json("https://openrouter.ai/api/v1/auth/key", Some(&k), &[]).await {
+            Ok(json) => {
+                let d = &json["data"];
+                if let Some(limit) = d["limit"].as_f64() {
+                    let remaining = d["limit_remaining"].as_f64().unwrap_or(limit);
+                    rows.push(Row::ok(
+                        P,
+                        "key limit",
+                        fmt_usd(remaining),
+                        format!(
+                            "of {} limit remaining; resets {}",
+                            fmt_usd(limit),
+                            d["limit_reset"].as_str().unwrap_or("n/a")
+                        ),
+                    ));
+                } else {
+                    rows.push(Row::ok(
+                        P,
+                        "key limit",
+                        "unlimited",
+                        "no limit set on this key",
+                    ));
+                }
+                rows.push(Row::ok(
+                    P,
+                    "usage (daily)",
+                    fmt_usd(d["usage_daily"].as_f64().unwrap_or(0.0)),
+                    String::new(),
+                ));
+                rows.push(Row::ok(
+                    P,
+                    "usage (weekly)",
+                    fmt_usd(d["usage_weekly"].as_f64().unwrap_or(0.0)),
+                    String::new(),
+                ));
+                rows.push(Row::ok(
+                    P,
+                    "usage (monthly)",
+                    fmt_usd(d["usage_monthly"].as_f64().unwrap_or(0.0)),
+                    String::new(),
+                ));
+            }
+            Err(e) => rows.push(Row::err(P, format!("key endpoint: {e}"))),
+        }
+    }
+
+    rows
+}
+
+// ---------- Ollama Cloud ----------
+
+pub async fn ollama_cloud() -> ProviderResult {
+    const P: &str = "Ollama Cloud";
+    let Some(key) = env_opt(&["OLLAMA_API_KEY"]) else {
+        return vec![Row::note(P, "status", "set OLLAMA_API_KEY to enable")];
+    };
+
+    let mut rows = Vec::new();
+
+    match get_json("https://ollama.com/api/balance", Some(&key), &[]).await {
+        Ok(json) => {
+            if let Some(inc) = json.get("included") {
+                let bal = inc["balance_usd"].as_f64().unwrap_or(0.0);
+                let allow = inc["allowance_usd"].as_f64().unwrap_or(0.0);
+                let until = inc["period"]["until"].as_str().unwrap_or("?").to_string();
+                rows.push(Row::ok(
+                    P,
+                    "included balance",
+                    format!("{} / {}", fmt_usd(bal), fmt_usd(allow)),
+                    format!("resets {until}"),
+                ));
+            }
+            if let Some(p) = json.get("purchased") {
+                rows.push(Row::ok(
+                    P,
+                    "purchased balance",
+                    fmt_usd(p["balance_usd"].as_f64().unwrap_or(0.0)),
+                    "pay-as-you-go credits",
+                ));
+            }
+        }
+        Err(e) => rows.push(Row::err(P, format!("balance endpoint: {e}"))),
+    }
+
+    match get_json("https://ollama.com/api/usage?range=30d", Some(&key), &[]).await {
+        Ok(json) => {
+            if let Some(t) = json.get("totals") {
+                let reqs = t["request_count"].as_u64().unwrap_or(0);
+                let cost = t["usage_usd"].as_f64().unwrap_or(0.0);
+                let tin = t["input_tokens"].as_u64().unwrap_or(0);
+                let tout = t["output_tokens"].as_u64().unwrap_or(0);
+                rows.push(Row::ok(
+                    P,
+                    "usage (30d)",
+                    fmt_usd(cost),
+                    format!("{reqs} requests · {tin} in / {tout} out tokens"),
+                ));
+            }
+        }
+        Err(e) => rows.push(Row::err(P, format!("usage endpoint: {e}"))),
+    }
+
+    rows
+}
+
+// ---------- OpenCode Go (subscription windows) ----------
+
+pub async fn opencode_go() -> ProviderResult {
+    const P: &str = "OpenCode Go";
+    let Some(key) = env_opt(&["OPENCODE_GO_API_KEY", "OPENCODE_API_KEY"]) else {
+        return vec![Row::note(
+            P,
+            "status",
+            "set OPENCODE_GO_API_KEY (or OPENCODE_API_KEY) to enable",
+        )];
+    };
+
+    match get_json("https://opencode.ai/zen/go/v1/usage", Some(&key), &[]).await {
+        Ok(json) => parse_go_usage(P, &json),
+        Err(e) if e.starts_with("HTTP 403") || e.starts_with("HTTP 401") => {
+            vec![Row::note(
+                P,
+                "status",
+                "key has no Go subscription (or it expired) — see opencode.ai/console",
+            )]
+        }
+        Err(e) => vec![Row::err(P, format!("usage endpoint: {e}"))],
+    }
+}
+
+/// The exact schema of /zen/go/v1/usage is not officially documented, so parse
+/// defensively: look for rolling/weekly/monthly objects at the top level or
+/// under common wrapper keys.
+fn parse_go_usage(p: &'static str, json: &Value) -> ProviderResult {
+    let root = ["usage", "data", "windows"]
+        .iter()
+        .find_map(|k| json.get(*k))
+        .unwrap_or(json);
+
+    let mut rows = Vec::new();
+    for (label, keys) in [
+        (
+            "5h window",
+            &["rolling", "five_hour", "fiveHour", "session", "5h"][..],
+        ),
+        ("weekly", &["weekly", "week"][..]),
+        ("monthly", &["monthly", "month"][..]),
+    ] {
+        let Some(window) = keys.iter().find_map(|k| root.get(*k)) else {
+            continue;
+        };
+        let percent = window
+            .get("percent")
+            .and_then(Value::as_f64)
+            .or_else(|| window.get("percentUsed").and_then(Value::as_f64))
+            .or_else(|| {
+                let used = window.get("usedMicroCents").and_then(Value::as_f64)?;
+                let limit = window.get("limitMicroCents").and_then(Value::as_f64)?;
+                (limit > 0.0).then(|| used / limit * 100.0)
+            });
+        let resets = window
+            .get("resetsAt")
+            .or_else(|| window.get("resets_at"))
+            .and_then(Value::as_str)
+            .unwrap_or("?");
+        match percent {
+            Some(pct) => rows.push(Row::ok(
+                p,
+                label,
+                format!("{pct:.0}% used"),
+                format!("resets {resets}"),
+            )),
+            None => rows.push(Row::note(
+                p,
+                label,
+                format!("unrecognized window shape: {window}"),
+            )),
+        }
+    }
+
+    if rows.is_empty() {
+        rows.push(Row::err(p, format!("unrecognized usage payload: {json}")));
+    }
+    rows
+}
+
+// ---------- OpenCode Zen (prepaid balance) ----------
+
+pub async fn opencode_zen() -> ProviderResult {
+    const P: &str = "OpenCode Zen";
+
+    // Path 1: bearer API key against the console billing endpoint.
+    if let Some(key) = env_opt(&["OPENCODE_ZEN_API_KEY", "OPENCODE_API_KEY"]) {
+        match get_json(
+            "https://opencode.ai/console/api/billing/status",
+            Some(&key),
+            &[],
+        )
+        .await
+        {
+            Ok(json) => return parse_zen_billing(P, &json),
+            Err(e) => {
+                if env_opt(&["OPENCODE_CONSOLE_COOKIE"]).is_none() {
+                    return vec![Row::err(P, format!("billing endpoint: {e}"))];
+                }
+            }
+        }
+    }
+
+    // Path 2: console session cookie + workspace id.
+    if let Some(cookie) = env_opt(&["OPENCODE_CONSOLE_COOKIE"]) {
+        let cookie_header = if cookie.contains('=') {
+            cookie
+        } else {
+            format!("__Host-console_session={cookie}")
+        };
+        let org = match env_opt(&["OPENCODE_WORKSPACE_ID"]) {
+            Some(id) => Some(id),
+            None => match get_json(
+                "https://opencode.ai/console/api/orgs",
+                None,
+                &[("cookie", &cookie_header)],
+            )
+            .await
+            {
+                Ok(json) => first_org_id(&json),
+                Err(e) => return vec![Row::err(P, format!("orgs endpoint: {e}"))],
+            },
+        };
+        let Some(org) = org else {
+            return vec![Row::err(
+                P,
+                "no workspace found in /console/api/orgs (set OPENCODE_WORKSPACE_ID)",
+            )];
+        };
+        return match get_json(
+            "https://opencode.ai/console/api/billing/status",
+            None,
+            &[("cookie", &cookie_header), ("x-org-id", &org)],
+        )
+        .await
+        {
+            Ok(json) => parse_zen_billing(P, &json),
+            Err(e) => vec![Row::err(P, format!("billing endpoint: {e}"))],
+        };
+    }
+
+    vec![Row::note(
+        P,
+        "status",
+        "set OPENCODE_API_KEY (bearer) or OPENCODE_CONSOLE_COOKIE to enable",
+    )]
+}
+
+fn first_org_id(json: &Value) -> Option<String> {
+    // Tolerate either a bare array or { data/orgs/workspaces: [...] }
+    let arr = json.as_array().cloned().or_else(|| {
+        ["data", "orgs", "workspaces", "organizations"]
+            .iter()
+            .find_map(|k| json.get(*k).and_then(Value::as_array).cloned())
+    })?;
+    let first = arr.first()?;
+    first
+        .get("id")
+        .or_else(|| first.get("orgId"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+fn parse_zen_billing(p: &'static str, json: &Value) -> ProviderResult {
+    let balance = json
+        .get("balanceMicroCents")
+        .and_then(|v| v.as_f64().or_else(|| v.as_str()?.parse().ok()));
+    let available = json
+        .get("availableMicroCents")
+        .and_then(|v| v.as_f64().or_else(|| v.as_str()?.parse().ok()));
+    match balance {
+        Some(b) => {
+            let mut detail = json
+                .get("mode")
+                .and_then(Value::as_str)
+                .unwrap_or("prepaid")
+                .to_string();
+            if let Some(a) = available {
+                detail.push_str(&format!(" · available {}", fmt_micro_cents(a)));
+            }
+            vec![Row::ok(p, "balance", fmt_micro_cents(b), detail)]
+        }
+        None => vec![Row::err(p, format!("unrecognized billing payload: {json}"))],
+    }
+}
+
+// ---------- Cerebras ----------
+
+pub async fn cerebras() -> ProviderResult {
+    const P: &str = "Cerebras";
+    let Some(key) = env_opt(&["CEREBRAS_API_KEY"]) else {
+        return vec![Row::note(
+            P,
+            "status",
+            "set CEREBRAS_API_KEY to enable (auth check only)",
+        )];
+    };
+
+    // Cerebras has no public usage/billing API; it only exposes an
+    // OpenAI-compatible surface. We verify the key and point at the console.
+    match get_json("https://api.cerebras.ai/v1/models", Some(&key), &[]).await {
+        Ok(_) => vec![
+            Row::ok(
+                P,
+                "api key",
+                "valid",
+                "authenticated against api.cerebras.ai",
+            ),
+            Row::note(
+                P,
+                "usage & credits",
+                "no public API — check cloud.cerebras.ai → Analytics / Billing",
+            ),
+        ],
+        Err(e) => vec![Row::err(P, format!("auth check failed: {e}"))],
+    }
+}
