@@ -19,7 +19,7 @@ struct Cli {
     json: bool,
 
     /// Only check the given providers (comma-separated; built-ins:
-    /// openrouter,ollama,opencode-go,opencode-zen,cerebras, plus any custom
+    /// openrouter,ollama,opencode-go,opencode-zen,cerebras,deepseek, plus any custom
     /// providers added with `inference-usage add`)
     #[arg(long, value_delimiter = ',')]
     only: Vec<String>,
@@ -90,6 +90,7 @@ async fn run_report(cli: Cli) {
         ("opencode-go".into(), Box::pin(providers::opencode_go())),
         ("opencode-zen".into(), Box::pin(providers::opencode_zen())),
         ("cerebras".into(), Box::pin(providers::cerebras())),
+        ("deepseek".into(), Box::pin(providers::deepseek())),
     ];
     for custom_provider in custom::load() {
         let id = custom_provider.name.clone();

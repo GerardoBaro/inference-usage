@@ -9,6 +9,7 @@ CLI that prints a snapshot of your inference consumption and limits across provi
 | OpenCode Go | 5h / weekly / monthly window % used + reset times | `OPENCODE_GO_API_KEY` or `OPENCODE_API_KEY` |
 | OpenCode Zen | prepaid balance (micro-cents → USD) | `OPENCODE_API_KEY` (bearer) or `OPENCODE_CONSOLE_COOKIE` |
 | Cerebras | API-key validity only — **no public usage/billing API** | `CEREBRAS_API_KEY` |
+| DeepSeek | prepaid balance (amounts and currency come from the payload) | `DEEPSEEK_API_KEY` |
 | Custom (via `add`) | API-key validity only — one authenticated GET per run | env var you choose |
 
 ## Install
@@ -36,7 +37,7 @@ providers; use the arrow keys (or type a number on a non-interactive terminal)
 and press Enter. Entries marked `✓ configured` already have credentials (from
 an env var or the config file). The menu has two kinds of entries:
 
-- **Built-in providers** (OpenRouter, Ollama Cloud, OpenCode Go/Zen, Cerebras):
+- **Built-in providers** (OpenRouter, Ollama Cloud, OpenCode Go/Zen, Cerebras, DeepSeek):
   the wizard asks for their API keys (hidden input; Enter skips a key) and
   stores them in the config file — see below.
 - **Custom provider**: a provider that is not built in. Custom providers are
@@ -116,4 +117,7 @@ Custom providers appear in the report like the built-ins, including with
 - **Cerebras** has no usage/billing API. The tool only verifies that the key
   authenticates against `api.cerebras.ai` and points you to
   cloud.cerebras.ai → Analytics / Billing.
+- **DeepSeek** reads the account's prepaid balance from `GET /user/balance`
+  (api-docs.deepseek.com). Amounts are strings and the currency (`CNY` or `USD`)
+  comes from the payload, so values are shown as e.g. `CNY 110.00`.
 - All endpoints are queried read-only, with a 15 s timeout, concurrently.

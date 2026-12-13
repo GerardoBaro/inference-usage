@@ -27,6 +27,7 @@ pub const BUILTIN_NAMES: &[&str] = &[
     "opencode-go",
     "opencode-zen",
     "cerebras",
+    "deepseek",
 ];
 
 /// Env var names each built-in reads for credentials, in lookup order.
@@ -47,6 +48,7 @@ const BUILTIN_CREDENTIALS: &[(&str, &[&str])] = &[
         ],
     ),
     ("cerebras", &["CEREBRAS_API_KEY"]),
+    ("deepseek", &["DEEPSEEK_API_KEY"]),
 ];
 
 fn builtin_credential_vars(id: &str) -> Option<&'static [&'static str]> {
@@ -560,6 +562,7 @@ fn builtin_label(id: &str) -> &'static str {
         "opencode-go" => "OpenCode Go — subscription window usage",
         "opencode-zen" => "OpenCode Zen — prepaid balance",
         "cerebras" => "Cerebras — key check only (no usage API)",
+        "deepseek" => "DeepSeek — prepaid balance",
         _ => "built-in provider",
     }
 }
