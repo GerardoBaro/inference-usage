@@ -52,6 +52,21 @@ enum Command {
         #[arg(long)]
         force: bool,
     },
+
+    /// List all providers (built-ins and custom) and whether they are configured
+    List,
+
+    /// Remove a custom provider, or a built-in's stored credentials
+    Remove {
+        /// Provider id (custom provider name or built-in id), case-insensitive
+        name: String,
+    },
+
+    /// Run a single provider and print its rows
+    Test {
+        /// Provider id (custom provider name or built-in id), case-insensitive
+        name: String,
+    },
 }
 
 type ProviderFuture = Pin<Box<dyn Future<Output = providers::ProviderResult> + Send>>;
@@ -79,11 +94,19 @@ async fn main() {
             .await;
             std::process::exit(code);
         }
+        Some(Command::List) => std::process::exit(custom::run_list(cli.json)),
+        Some(Command::Remove { name }) => std::process::exit(custom::run_remove(&name)),
+        Some(Command::Test { name }) => {
+            let code = run_test(cli.json, name).await;
+            std::process::exit(code);
+        }
         None => run_report(cli).await,
     }
 }
 
-async fn run_report(cli: Cli) {
+/// Every provider this binary can run: the built-ins first, then the custom
+/// providers from the user config.
+fn all_providers() -> Vec<(String, ProviderFuture)> {
     let mut all: Vec<(String, ProviderFuture)> = vec![
         ("openrouter".into(), Box::pin(providers::openrouter())),
         ("ollama".into(), Box::pin(providers::ollama_cloud())),
@@ -96,14 +119,12 @@ async fn run_report(cli: Cli) {
         let id = custom_provider.name.clone();
         all.push((id, Box::pin(async move { custom_provider.check().await })));
     }
+    all
+}
 
-    let selected: Vec<_> = all
-        .into_iter()
-        .filter(|(name, _)| {
-            cli.only.is_empty() || cli.only.iter().any(|o| o.eq_ignore_ascii_case(name))
-        })
-        .collect();
-
+/// Fetch the selected providers concurrently, keep their order, render the
+/// rows (JSON or table) and return the exit code: 1 if any row is an error.
+async fn fetch_and_render(json: bool, selected: Vec<(String, ProviderFuture)>) -> i32 {
     let mut set = tokio::task::JoinSet::new();
     for (idx, (_, f)) in selected.into_iter().enumerate() {
         set.spawn(async move { (idx, f.await) });
@@ -117,12 +138,12 @@ async fn run_report(cli: Cli) {
     }
     let rows: Vec<providers::Row> = ordered.into_iter().flatten().flatten().collect();
 
-    if cli.json {
+    if json {
         println!(
             "{}",
             serde_json::to_string_pretty(&rows).expect("serialize rows")
         );
-        return;
+        return 0;
     }
 
     let mut table = Table::new();
@@ -143,6 +164,41 @@ async fn run_report(cli: Cli) {
     println!("{table}");
 
     if rows.iter().any(|r| r.metric == "error") {
-        std::process::exit(1);
+        1
+    } else {
+        0
     }
+}
+
+async fn run_report(cli: Cli) {
+    let selected: Vec<_> = all_providers()
+        .into_iter()
+        .filter(|(name, _)| {
+            cli.only.is_empty() || cli.only.iter().any(|o| o.eq_ignore_ascii_case(name))
+        })
+        .collect();
+    let code = fetch_and_render(cli.json, selected).await;
+    if code != 0 {
+        std::process::exit(code);
+    }
+}
+
+/// `inference-usage test <id>`: run only the named provider and print its
+/// rows like the default report. Returns the process exit code.
+async fn run_test(json: bool, name: String) -> i32 {
+    let selected: Vec<_> = all_providers()
+        .into_iter()
+        .filter(|(id, _)| id.eq_ignore_ascii_case(&name))
+        .collect();
+    if selected.is_empty() {
+        let mut ids: Vec<String> = custom::BUILTIN_NAMES
+            .iter()
+            .map(|id| (*id).to_string())
+            .collect();
+        ids.extend(custom::load().into_iter().map(|p| p.name));
+        eprintln!("error: no provider named `{name}`");
+        eprintln!("valid provider ids: {}", ids.join(", "));
+        return 1;
+    }
+    fetch_and_render(json, selected).await
 }

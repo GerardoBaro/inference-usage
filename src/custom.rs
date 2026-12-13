@@ -15,6 +15,7 @@ use std::fs;
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 
+use comfy_table::{Cell, Table};
 use serde::{Deserialize, Serialize};
 
 use crate::providers::{self, ProviderResult, Row};
@@ -177,6 +178,16 @@ pub(crate) fn save_credentials(pairs: &[(String, String)]) -> Result<PathBuf, St
     write_file(&path, &file)
 }
 
+/// Whether a custom provider has credentials available: either its key env
+/// var is set, or an API key is stored in the config file.
+pub fn custom_configured(provider: &CustomProvider) -> bool {
+    let env_set = match provider.key_env.as_deref() {
+        Some(var) => std::env::var_os(var).is_some(),
+        None => false,
+    };
+    env_set || provider.api_key.is_some()
+}
+
 fn write_file(path: &PathBuf, file: &ProvidersFile) -> Result<PathBuf, String> {
     let mut out = String::from(
         "# inference-usage config (managed by `inference-usage add`)\n\
@@ -278,6 +289,147 @@ fn resolve_key(
         return Some((k, source));
     }
     stored.map(|k| (k, "providers.toml".to_string()))
+}
+
+// ────────── list / remove / test support ──────────
+
+/// One row of `inference-usage list`; also the JSON shape of `--json list`.
+#[derive(Serialize)]
+struct ListEntry {
+    id: String,
+    label: String,
+    configured: bool,
+}
+
+/// `inference-usage list`: print every provider (built-ins first, then the
+/// custom ones from the config) with its configuration status, then the
+/// config file path. Returns the process exit code (always 0).
+pub fn run_list(json: bool) -> i32 {
+    let mut entries: Vec<ListEntry> = Vec::new();
+    for id in BUILTIN_NAMES {
+        entries.push(ListEntry {
+            id: (*id).to_string(),
+            label: builtin_label(id).to_string(),
+            configured: builtin_configured(id),
+        });
+    }
+    for provider in load() {
+        entries.push(ListEntry {
+            id: provider.name.clone(),
+            label: provider.label.clone(),
+            configured: custom_configured(&provider),
+        });
+    }
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&entries).expect("serialize list entries")
+        );
+        return 0;
+    }
+
+    let mut table = Table::new();
+    table.set_header(vec!["Provider", "Description", "Status"]);
+    for entry in &entries {
+        let status = if entry.configured {
+            "✓ configured"
+        } else {
+            "— not configured"
+        };
+        table.add_row(vec![
+            Cell::new(&entry.id),
+            Cell::new(&entry.label),
+            Cell::new(status),
+        ]);
+    }
+    println!("{table}");
+    println!("config file: {}", config_path().display());
+    0
+}
+
+/// Keys of the `[credentials]` table that belong to a built-in provider: the
+/// entries `remove` deletes. Environment variables are never touched.
+fn removable_credential_keys(
+    credentials: &BTreeMap<String, String>,
+    vars: &[&'static str],
+) -> Vec<String> {
+    vars.iter()
+        .filter(|var| credentials.contains_key(**var))
+        .map(|var| (*var).to_string())
+        .collect()
+}
+
+/// `inference-usage remove <id>`: delete a custom provider entry, or — for a
+/// built-in — delete only its stored `[credentials]` entries (environment
+/// variables are never touched). Returns the process exit code.
+pub fn run_remove(name: &str) -> i32 {
+    let name = name.trim().to_lowercase();
+    let path = config_path();
+    let mut file = match read_file_strict(&path) {
+        Ok(file) => file,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+
+    if let Some(index) = file.providers.iter().position(|p| p.name == name) {
+        let removed = file.providers.remove(index);
+        match write_file(&path, &file) {
+            Ok(path) => {
+                println!(
+                    "Removed custom provider `{}` (label `{}`) from {} ✓",
+                    removed.name,
+                    removed.label,
+                    path.display()
+                );
+                0
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                1
+            }
+        }
+    } else {
+        remove_builtin_credentials(&mut file, &name, &path)
+    }
+}
+
+/// Delete the `[credentials]` entries stored for a built-in provider.
+/// Exits non-zero when the id is unknown or nothing was stored.
+fn remove_builtin_credentials(file: &mut ProvidersFile, name: &str, path: &PathBuf) -> i32 {
+    let Some(vars) = builtin_credential_vars(name) else {
+        eprintln!("error: `{name}` is not a custom provider or a built-in id");
+        return 1;
+    };
+    let keys = removable_credential_keys(&file.credentials, vars);
+    if keys.is_empty() {
+        println!(
+            "`{name}` has no stored credentials — it may rely on environment \
+             variables, which cannot be removed from here"
+        );
+        return 1;
+    }
+    for key in &keys {
+        file.credentials.remove(key);
+    }
+    match write_file(path, file) {
+        Ok(path) => {
+            println!(
+                "Removed stored credential(s) for built-in `{name}` from {} ✓",
+                path.display()
+            );
+            for key in &keys {
+                println!("  {key}");
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            1
+        }
+    }
 }
 
 // ────────── wizard ──────────
@@ -567,7 +719,7 @@ fn builtin_label(id: &str) -> &'static str {
     }
 }
 
-fn builtin_configured(id: &str) -> bool {
+pub fn builtin_configured(id: &str) -> bool {
     builtin_credential_vars(id)
         .map(|vars| {
             vars.iter().any(|v| std::env::var_os(v).is_some()) || stored_credential(vars).is_some()
@@ -850,6 +1002,70 @@ mod tests {
             None
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn builtin_credential_vars_mapping() {
+        assert_eq!(
+            builtin_credential_vars("openrouter"),
+            Some(&["OPENROUTER_API_KEY", "OPENROUTER_MANAGEMENT_KEY"][..])
+        );
+        assert_eq!(
+            builtin_credential_vars("opencode-zen"),
+            Some(
+                &[
+                    "OPENCODE_ZEN_API_KEY",
+                    "OPENCODE_API_KEY",
+                    "OPENCODE_CONSOLE_COOKIE",
+                    "OPENCODE_WORKSPACE_ID"
+                ][..]
+            )
+        );
+        assert_eq!(
+            builtin_credential_vars("deepseek"),
+            Some(&["DEEPSEEK_API_KEY"][..])
+        );
+        assert_eq!(builtin_credential_vars("groq"), None);
+    }
+
+    #[test]
+    fn removable_credential_keys_only_matches_stored_builtin_vars() {
+        let mut credentials = BTreeMap::new();
+        credentials.insert("OPENROUTER_API_KEY".to_string(), "sk-or".into());
+        credentials.insert("OPENROUTER_MANAGEMENT_KEY".to_string(), "sk-or-mgmt".into());
+        credentials.insert("CEREBRAS_API_KEY".to_string(), "csk".into());
+        // Only the openrouter vars that are actually stored are removable.
+        assert_eq!(
+            removable_credential_keys(&credentials, builtin_credential_vars("openrouter").unwrap()),
+            vec![
+                "OPENROUTER_API_KEY".to_string(),
+                "OPENROUTER_MANAGEMENT_KEY".to_string()
+            ]
+        );
+        // A built-in whose vars are not stored yields nothing to remove.
+        assert!(removable_credential_keys(
+            &credentials,
+            builtin_credential_vars("deepseek").unwrap()
+        )
+        .is_empty());
+        assert!(removable_credential_keys(&credentials, &["NOT_STORED"]).is_empty());
+    }
+
+    #[test]
+    fn custom_configured_without_key_env() {
+        // With key_env unset the check is deterministic (no env lookup):
+        // a stored api_key counts as configured, nothing counts as not.
+        let base = || CustomProvider {
+            name: "groq".into(),
+            label: "Groq".into(),
+            key_env: None,
+            api_key: None,
+            check_url: "https://api.groq.com/openai/v1/models".into(),
+        };
+        let mut stored = base();
+        stored.api_key = Some("gsk-test".into());
+        assert!(custom_configured(&stored));
+        assert!(!custom_configured(&base()));
     }
 
     #[test]
