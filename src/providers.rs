@@ -634,3 +634,156 @@ mod tests {
         assert!(rows[0].detail.contains("unexpected balance payload"));
     }
 }
+
+#[cfg(test)]
+mod parser_tests {
+    use super::{first_org_id, parse_go_usage, parse_zen_billing};
+    use serde_json::json;
+
+    // ---------- parse_go_usage ----------
+
+    #[test]
+    fn parse_go_usage_top_level_windows() {
+        let json = json!({
+            "rolling": { "percent": 42.0, "resetsAt": "2026-01-01T00:00:00Z" },
+            "weekly": { "percent": 10.0, "resetsAt": "2026-01-07T00:00:00Z" },
+            "monthly": { "percent": 5.0, "resetsAt": "2026-02-01T00:00:00Z" },
+        });
+        let rows = parse_go_usage("OpenCode Go", &json);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].provider, "OpenCode Go");
+        assert_eq!(rows[0].metric, "5h window");
+        assert_eq!(rows[0].value, "42% used");
+        assert_eq!(rows[0].detail, "resets 2026-01-01T00:00:00Z");
+        assert_eq!(rows[1].metric, "weekly");
+        assert_eq!(rows[1].value, "10% used");
+        assert_eq!(rows[2].metric, "monthly");
+        assert_eq!(rows[2].value, "5% used");
+        assert!(rows.iter().all(|r| r.provider == "OpenCode Go"));
+    }
+
+    #[test]
+    fn parse_go_usage_wrapped_usage_microcents() {
+        let json = json!({
+            "usage": {
+                "rolling": { "usedMicroCents": 25, "limitMicroCents": 100 }
+            }
+        });
+        let rows = parse_go_usage("OpenCode Go", &json);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].metric, "5h window");
+        // 25 / 100 * 100 = 25%
+        assert_eq!(rows[0].value, "25% used");
+        assert_eq!(rows[0].detail, "resets ?");
+    }
+
+    #[test]
+    fn parse_go_usage_percent_used_camel_case() {
+        let json = json!({
+            "weekly": { "percentUsed": 60.0, "resets_at": "2026-01-08T00:00:00Z" }
+        });
+        let rows = parse_go_usage("OpenCode Go", &json);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].metric, "weekly");
+        assert_eq!(rows[0].value, "60% used");
+        assert_eq!(rows[0].detail, "resets 2026-01-08T00:00:00Z");
+    }
+
+    #[test]
+    fn parse_go_usage_window_without_percent_is_noted() {
+        let json = json!({ "rolling": { "foo": "bar" } });
+        let rows = parse_go_usage("OpenCode Go", &json);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].metric, "5h window");
+        assert_eq!(rows[0].value, "n/a");
+        assert!(rows[0].detail.contains("unrecognized window shape"));
+    }
+
+    #[test]
+    fn parse_go_usage_unrecognized_payload_errors() {
+        let json = json!({ "unexpected": true });
+        let rows = parse_go_usage("OpenCode Go", &json);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].provider, "OpenCode Go");
+        assert_eq!(rows[0].metric, "error");
+        assert_eq!(rows[0].value, "—");
+        assert!(rows[0].detail.starts_with("unrecognized usage payload: "));
+    }
+
+    // ---------- first_org_id ----------
+
+    #[test]
+    fn first_org_id_bare_array() {
+        let json = json!([
+            { "id": "org_123" },
+            { "id": "org_456" }
+        ]);
+        assert_eq!(first_org_id(&json).as_deref(), Some("org_123"));
+    }
+
+    #[test]
+    fn first_org_id_orgs_wrapper() {
+        let json = json!({ "orgs": [ { "orgId": "org_789" } ] });
+        assert_eq!(first_org_id(&json).as_deref(), Some("org_789"));
+    }
+
+    #[test]
+    fn first_org_id_empty_array_is_none() {
+        let json = json!([]);
+        assert_eq!(first_org_id(&json), None);
+    }
+
+    #[test]
+    fn first_org_id_entry_without_id_is_none() {
+        let json = json!([{ "name": "Acme" }]);
+        assert_eq!(first_org_id(&json), None);
+        let json = json!({ "orgs": [] });
+        assert_eq!(first_org_id(&json), None);
+        let json = json!({});
+        assert_eq!(first_org_id(&json), None);
+    }
+
+    // ---------- parse_zen_billing ----------
+
+    #[test]
+    fn parse_zen_billing_numeric_balance() {
+        let json = json!({ "balanceMicroCents": 100_000_000 });
+        let rows = parse_zen_billing("OpenCode Zen", &json);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].provider, "OpenCode Zen");
+        assert_eq!(rows[0].metric, "balance");
+        assert_eq!(rows[0].value, "$1.00");
+        assert_eq!(rows[0].detail, "prepaid");
+    }
+
+    #[test]
+    fn parse_zen_billing_string_balance() {
+        let json = json!({ "balanceMicroCents": "250000000" });
+        let rows = parse_zen_billing("OpenCode Zen", &json);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].value, "$2.50");
+    }
+
+    #[test]
+    fn parse_zen_billing_mode_and_available_in_detail() {
+        let json = json!({
+            "balanceMicroCents": 50_000_000,
+            "availableMicroCents": 30_000_000,
+            "mode": "paygo"
+        });
+        let rows = parse_zen_billing("OpenCode Zen", &json);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].value, "$0.50");
+        assert_eq!(rows[0].detail, "paygo · available $0.30");
+    }
+
+    #[test]
+    fn parse_zen_billing_missing_balance_errors() {
+        let json = json!({ "mode": "prepaid" });
+        let rows = parse_zen_billing("OpenCode Zen", &json);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].metric, "error");
+        assert_eq!(rows[0].value, "—");
+        assert!(rows[0].detail.starts_with("unrecognized billing payload: "));
+    }
+}
