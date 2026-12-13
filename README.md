@@ -14,9 +14,20 @@ CLI that prints a snapshot of your inference consumption and limits across provi
 
 ## Install
 
+From crates.io (once published):
+
+```sh
+cargo install inference-usage
+```
+
+Or from a local checkout:
+
 ```sh
 cargo install --path .
 ```
+
+Prebuilt binaries for Linux and macOS (amd64/arm64) are attached to each
+GitHub release tag.
 
 ## Usage
 
