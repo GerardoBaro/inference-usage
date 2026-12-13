@@ -35,6 +35,9 @@ GitHub release tag.
 inference-usage              # table of all configured providers
 inference-usage --json       # machine-readable output
 inference-usage --only ollama,opencode-go
+inference-usage list         # all providers (built-ins + custom) and their status
+inference-usage test deepseek   # run a single provider
+inference-usage remove groq     # remove a custom provider (or a built-in's stored credentials)
 ```
 
 Credentials come from the environment; a `.env` file in the current directory is
@@ -111,7 +114,28 @@ inference-usage add --name groq --key-env GROQ_API_KEY \
 ```
 
 Custom providers appear in the report like the built-ins, including with
-`--only groq`, and can be removed by editing `providers.toml`.
+`--only groq`, and can be removed with `inference-usage remove groq` (or by
+editing `providers.toml`).
+
+### Listing, testing and removing providers
+
+```sh
+inference-usage list            # table of every provider and whether it is configured
+inference-usage --json list     # machine-readable: [{id, label, configured}, ...]
+inference-usage test deepseek   # run just one provider (built-in id or custom name)
+inference-usage remove groq       # delete a custom provider from the config
+inference-usage remove openrouter # delete openrouter's stored credentials only
+```
+
+- `list` prints all six built-in providers followed by your custom providers,
+  each marked `✓ configured` (env var set or key stored in the config) or
+  `— not configured`, plus the path of the config file. Exits `0`.
+- `test <id>` runs only the named provider (case-insensitive) and prints its
+  rows like the default report; exits `1` if it returned an error row.
+- `remove <id>` deletes a custom `[[provider]]` entry. For a built-in id it
+  removes only the credentials stored in the config's `[credentials]` table —
+  environment variables are never touched (and cannot be removed from here).
+  Exits `1` if the id is unknown or a built-in has no stored credentials.
 
 ## Notes and caveats
 
