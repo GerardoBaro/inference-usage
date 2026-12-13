@@ -38,6 +38,10 @@ struct Cli {
     #[arg(long)]
     no_color: bool,
 
+    /// Exit with code 2 if any usage window is at or above this percent (e.g. --warn 80)
+    #[arg(long, value_name = "PCT")]
+    warn: Option<f64>,
+
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -148,6 +152,8 @@ struct ReportStyle {
     show_hints: bool,
     total: bool,
     color: bool,
+    /// Exit-code-2 threshold from `--warn` (percent used).
+    warn: Option<f64>,
 }
 
 impl ReportStyle {
@@ -157,6 +163,7 @@ impl ReportStyle {
             show_hints: cli.all,
             total: cli.total,
             color: colors_enabled(cli),
+            warn: cli.warn,
         }
     }
 
@@ -169,7 +176,8 @@ impl ReportStyle {
 }
 
 /// Fetch the selected providers concurrently, keep their order, render the
-/// rows (JSON or table) and return the exit code: 1 if any row is an error.
+/// rows (JSON or table) and return the exit code: 1 if any row is an error,
+/// 2 if a `--warn` threshold was exceeded, 0 otherwise.
 async fn fetch_and_render(style: &ReportStyle, selected: Vec<(String, ProviderFuture)>) -> i32 {
     let mut set = tokio::task::JoinSet::new();
     for (idx, (_, f)) in selected.into_iter().enumerate() {
@@ -197,36 +205,60 @@ async fn fetch_and_render(style: &ReportStyle, selected: Vec<(String, ProviderFu
     }
     let rows: Vec<providers::Row> = ordered.into_iter().flatten().flatten().collect();
 
+    // Threshold monitor (--warn): warnings go to stderr so that --json
+    // output on stdout stays machine-readable. Applies in both modes.
+    let mut threshold_exceeded = false;
+    if let Some(threshold) = style.warn {
+        for row in &rows {
+            if let Some(pct) = percent_used(&row.value) {
+                if pct >= threshold {
+                    // Print the percentage as it appears in the row value.
+                    let shown = row.value.split('%').next().unwrap_or_default();
+                    eprintln!(
+                        "warning: {} {} at {}% used (threshold {}%)",
+                        row.provider,
+                        row.metric,
+                        shown.trim(),
+                        threshold
+                    );
+                    threshold_exceeded = true;
+                }
+            }
+        }
+    }
+
     if style.json {
         println!(
             "{}",
             serde_json::to_string_pretty(&rows).expect("serialize rows")
         );
-        return 0;
-    }
-
-    let color = style.color;
-    let mut table = Table::new();
-    table.set_header(vec!["Provider", "Metric", "Value", "Detail"]);
-    for row in &rows {
-        if !style.show_hints && is_unconfigured_hint(row) {
-            continue;
+    } else {
+        let color = style.color;
+        let mut table = Table::new();
+        table.set_header(vec!["Provider", "Metric", "Value", "Detail"]);
+        for row in &rows {
+            if !style.show_hints && is_unconfigured_hint(row) {
+                continue;
+            }
+            table.add_row(vec![
+                Cell::new(&row.provider),
+                Cell::new(&row.metric),
+                value_cell(row, color),
+                Cell::new(&row.detail),
+            ]);
         }
-        table.add_row(vec![
-            Cell::new(&row.provider),
-            Cell::new(&row.metric),
-            value_cell(row, color),
-            Cell::new(&row.detail),
-        ]);
-    }
-    println!("{table}");
+        println!("{table}");
 
-    if style.total {
-        print_usd_total(&rows);
+        if style.total {
+            print_usd_total(&rows);
+        }
     }
 
-    if rows.iter().any(|r| r.metric == "error") {
+    let has_error = rows.iter().any(|r| r.metric == "error");
+    if has_error {
         1
+    } else if threshold_exceeded {
+        2
     } else {
         0
     }
@@ -343,5 +375,48 @@ mod tests {
             "set something in stone"
         )));
         assert!(!is_unconfigured_hint(&providers::Row::err("P", "boom")));
+    }
+}
+
+/// Parses the leading percentage of a row value such as `42% used` or
+/// `87.5% used`. Returns `None` when the value does not start with a number
+/// followed by `%` (e.g. `unlimited`, `$3.00`, `n/a`, `—`).
+fn percent_used(value: &str) -> Option<f64> {
+    let (number, _) = value.split_once('%')?;
+    number.trim().parse().ok()
+}
+
+#[cfg(test)]
+mod warn_tests {
+    use super::*;
+
+    #[test]
+    fn parses_integer_percent() {
+        assert_eq!(percent_used("42% used"), Some(42.0));
+        assert_eq!(percent_used("25% used"), Some(25.0));
+    }
+
+    #[test]
+    fn parses_decimal_percent() {
+        assert_eq!(percent_used("87.5% used"), Some(87.5));
+    }
+
+    #[test]
+    fn parses_bare_percent() {
+        assert_eq!(percent_used("100%"), Some(100.0));
+    }
+
+    #[test]
+    fn rejects_values_without_percent() {
+        assert_eq!(percent_used("unlimited"), None);
+        assert_eq!(percent_used("$3.00"), None);
+        assert_eq!(percent_used("n/a"), None);
+        assert_eq!(percent_used("—"), None);
+    }
+
+    #[test]
+    fn rejects_non_numeric_before_percent() {
+        assert_eq!(percent_used("abc% used"), None);
+        assert_eq!(percent_used("% used"), None);
     }
 }
