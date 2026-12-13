@@ -106,10 +106,13 @@ async fn get_json(
     serde_json::from_str(&body).map_err(|e| format!("invalid JSON: {e}"))
 }
 
+/// Look up a credential: the environment first (in order), then the
+/// `[credentials]` table of the user config written by `inference-usage add`.
 pub(crate) fn env_opt(names: &[&str]) -> Option<String> {
     names
         .iter()
         .find_map(|n| std::env::var(n).ok().filter(|v| !v.trim().is_empty()))
+        .or_else(|| crate::custom::stored_credential(names))
 }
 
 fn fmt_usd(v: f64) -> String {

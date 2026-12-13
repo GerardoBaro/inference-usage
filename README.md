@@ -39,10 +39,11 @@ usage/billing metrics stay hardcoded per provider.
 inference-usage add          # interactive wizard
 ```
 
-It asks for a provider id (used with `--only`), a display name, the API key and
-the URL to GET with `Authorization: Bearer <key>` (any 2xx means the key is
-valid). The key is typed with input hidden and stored in the user config with
-`0600` permissions:
+It asks for a provider id (used with `--only`; a built-in name such as
+`openrouter` stores credentials for that built-in instead, see below), a display
+name, the API key and the URL to GET with `Authorization: Bearer <key>` (any
+2xx means the key is valid). The key is typed with input hidden and stored in
+the user config with `0600` permissions:
 
 `$XDG_CONFIG_HOME/inference-usage/providers.toml` (default `~/.config/inference-usage/providers.toml`)
 
@@ -53,6 +54,28 @@ label = "Groq"
 api_key = "gsk_..."                       # stored secret (file is chmod 600)
 check_url = "https://api.groq.com/openai/v1/models"
 ```
+
+### Built-in providers (e.g. OpenRouter)
+
+You can also use the wizard to store credentials for a **built-in** provider —
+no need to export env vars. Run:
+
+```sh
+inference-usage add        # then type e.g. "openrouter"
+```
+
+and paste the requested keys (hidden input; press Enter to skip any of them).
+They are stored in a `[credentials]` table in the same file (chmod 600):
+
+```toml
+[credentials]
+OPENROUTER_API_KEY = "sk-or-..."
+```
+
+Built-in providers read their env vars first and fall back to `[credentials]`,
+so an explicitly exported env var always wins. The full report (credits, usage,
+limits) works exactly as with env vars — this is the recommended way to use
+`inference-usage` with just the wizard.
 
 Alternatively, leave the key prompt empty and give the name of an environment
 variable instead (`key_env = "GROQ_API_KEY"`); nothing secret is written to
