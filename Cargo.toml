@@ -1,6 +1,6 @@
 [package]
 name = "inference-usage"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Check inference consumption and limits across providers (OpenRouter, Ollama Cloud, OpenCode Go/Zen, Cerebras)"
 license = "MIT"
