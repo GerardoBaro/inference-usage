@@ -5,16 +5,22 @@
 //! interactive `inference-usage add` command. They are intentionally minimal:
 //! a health check that verifies the API key with one authenticated GET request.
 //! Usage/billing metrics stay hardcoded per provider.
+//!
+//! Built-in providers can also be given credentials through the same file
+//! (`[credentials]` table), used as a fallback when the environment variable is
+//! not set. The file is written with 0600 permissions because it holds secrets.
 
+use std::collections::BTreeMap;
 use std::fs;
-use std::io::{BufRead, Write};
+use std::io::{BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
 use crate::providers::{self, ProviderResult, Row};
 
-/// Built-in provider ids; custom providers may not reuse them.
+/// Built-in provider ids. In the wizard, choosing one stores its credentials
+/// in the config instead of creating a custom entry.
 pub const BUILTIN_NAMES: &[&str] = &[
     "openrouter",
     "ollama",
@@ -23,6 +29,43 @@ pub const BUILTIN_NAMES: &[&str] = &[
     "cerebras",
 ];
 
+/// Env var names each built-in reads for credentials, in lookup order.
+const BUILTIN_CREDENTIALS: &[(&str, &[&str])] = &[
+    (
+        "openrouter",
+        &["OPENROUTER_API_KEY", "OPENROUTER_MANAGEMENT_KEY"],
+    ),
+    ("ollama", &["OLLAMA_API_KEY"]),
+    ("opencode-go", &["OPENCODE_GO_API_KEY", "OPENCODE_API_KEY"]),
+    (
+        "opencode-zen",
+        &[
+            "OPENCODE_ZEN_API_KEY",
+            "OPENCODE_API_KEY",
+            "OPENCODE_CONSOLE_COOKIE",
+            "OPENCODE_WORKSPACE_ID",
+        ],
+    ),
+    ("cerebras", &["CEREBRAS_API_KEY"]),
+];
+
+fn builtin_credential_vars(id: &str) -> Option<&'static [&'static str]> {
+    BUILTIN_CREDENTIALS
+        .iter()
+        .find(|(n, _)| *n == id)
+        .map(|(_, vars)| *vars)
+}
+
+/// Outcome of the wizard: either a new custom provider entry, or credentials
+/// to store for a built-in provider.
+enum AddOutcome {
+    Custom(CustomProvider),
+    Builtin {
+        id: String,
+        creds: Vec<(String, String)>,
+    },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CustomProvider {
     /// Lowercase id used with `--only` (e.g. `groq`).
@@ -30,14 +73,21 @@ pub struct CustomProvider {
     /// Display name shown in the report (e.g. `Groq`).
     pub label: String,
     /// Environment variable that holds the API key.
-    pub key_env: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_env: Option<String>,
+    /// API key stored directly in the config file. The env var (if set) takes precedence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
     /// URL to GET with `Authorization: Bearer <key>` to verify the key.
     pub check_url: String,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct ProvidersFile {
-    #[serde(rename = "provider", default)]
+    /// API keys for built-in providers, keyed by env var name (e.g. OPENROUTER_API_KEY).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    credentials: BTreeMap<String, String>,
+    #[serde(rename = "provider", default, skip_serializing_if = "Vec::is_empty")]
     providers: Vec<CustomProvider>,
 }
 
@@ -58,6 +108,20 @@ pub fn config_path() -> PathBuf {
         .join("providers.toml")
 }
 
+/// Precedence: environment variable (first match in `names`), then the
+/// `[credentials]` table of the user config written by `inference-usage add`.
+pub(crate) fn stored_credential(names: &[&str]) -> Option<String> {
+    stored_credential_in(&config_path(), names)
+}
+
+fn stored_credential_in(path: &std::path::Path, names: &[&str]) -> Option<String> {
+    let contents = fs::read_to_string(path).ok()?;
+    let parsed: ProvidersFile = toml::from_str(&contents).ok()?;
+    names
+        .iter()
+        .find_map(|n| parsed.credentials.get(*n).cloned())
+}
+
 /// Load custom providers from the user config. On any error, print a warning
 /// to stderr and return an empty list (built-ins still work).
 pub fn load() -> Vec<CustomProvider> {
@@ -65,19 +129,24 @@ pub fn load() -> Vec<CustomProvider> {
 }
 
 fn load_from(path: &PathBuf) -> Vec<CustomProvider> {
-    match fs::read_to_string(path) {
-        Ok(contents) => match toml::from_str::<ProvidersFile>(&contents) {
-            Ok(file) => file.providers,
-            Err(e) => {
-                eprintln!("warning: ignoring {}: {e}", path.display());
-                Vec::new()
-            }
-        },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+    match read_file_strict(path) {
+        Ok(file) => file.providers,
         Err(e) => {
-            eprintln!("warning: cannot read {}: {e}", path.display());
+            eprintln!("warning: {e}");
             Vec::new()
         }
+    }
+}
+
+/// Read and parse the config strictly: an existing-but-broken file is an error
+/// (so saving never silently discards hand-written entries).
+fn read_file_strict(path: &PathBuf) -> Result<ProvidersFile, String> {
+    match fs::read_to_string(path) {
+        Ok(contents) => {
+            toml::from_str(&contents).map_err(|e| format!("ignoring {}: {e}", path.display()))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ProvidersFile::default()),
+        Err(e) => Err(format!("cannot read {}: {e}", path.display())),
     }
 }
 
@@ -86,21 +155,36 @@ fn load_from(path: &PathBuf) -> Vec<CustomProvider> {
 /// never silently discard hand-written entries).
 pub fn save(provider: &CustomProvider) -> Result<PathBuf, String> {
     let path = config_path();
-    let mut providers = load_from(&path);
-    if let Some(slot) = providers.iter_mut().find(|p| p.name == provider.name) {
+    let mut file = read_file_strict(&path)?;
+    if let Some(slot) = file.providers.iter_mut().find(|p| p.name == provider.name) {
         *slot = provider.clone();
     } else {
-        providers.push(provider.clone());
+        file.providers.push(provider.clone());
     }
+    write_file(&path, &file)
+}
 
+/// Store credentials for built-in providers in the `[credentials]` table.
+/// Environment variables take precedence at lookup time.
+pub(crate) fn save_credentials(pairs: &[(String, String)]) -> Result<PathBuf, String> {
+    let path = config_path();
+    let mut file = read_file_strict(&path)?;
+    for (k, v) in pairs {
+        file.credentials.insert(k.clone(), v.clone());
+    }
+    write_file(&path, &file)
+}
+
+fn write_file(path: &PathBuf, file: &ProvidersFile) -> Result<PathBuf, String> {
     let mut out = String::from(
-        "# inference-usage custom providers (managed by `inference-usage add`)\n\
-         # Each [[provider]] is health-check only: one authenticated GET to check_url.\n\
-         # http_status: 2xx = key valid. Auth header is always `Authorization: Bearer $KEY`.\n\n",
+        "# inference-usage config (managed by `inference-usage add`)\n\
+         # [credentials] holds API keys for built-in providers, keyed by env var name.\n\
+         # [[provider]] entries are custom health-check-only providers (GET check_url with\n\
+         # a Bearer key). If both key_env and api_key are set, the env var wins.\n\
+         # This file can contain secrets — it is written with chmod 600.\n\n",
     );
     out.push_str(
-        &toml::to_string_pretty(&ProvidersFile { providers })
-            .map_err(|e| format!("failed to serialize config: {e}"))?,
+        &toml::to_string_pretty(file).map_err(|e| format!("failed to serialize config: {e}"))?,
     );
 
     if let Some(parent) = path.parent() {
@@ -109,20 +193,39 @@ pub fn save(provider: &CustomProvider) -> Result<PathBuf, String> {
     }
     let tmp = path.with_extension("toml.tmp");
     fs::write(&tmp, out).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-    fs::rename(&tmp, &path).map_err(|e| format!("cannot replace {}: {e}", path.display()))?;
-    Ok(path)
+    fs::rename(&tmp, path).map_err(|e| format!("cannot replace {}: {e}", path.display()))?;
+    // The config may hold plaintext API keys: restrict it to the owner.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = fs::set_permissions(path, fs::Permissions::from_mode(0o600)) {
+            eprintln!(
+                "warning: could not set 0600 permissions on {}: {e}",
+                path.display()
+            );
+        }
+    }
+    Ok(path.clone())
 }
 
 impl CustomProvider {
     /// Health check: one authenticated GET. 2xx means the key works.
     pub async fn check(&self) -> ProviderResult {
         let p = self.label.as_str();
-        let Some(key) = providers::env_opt(&[self.key_env.as_str()]) else {
-            return vec![Row::note(
-                p,
-                "status",
-                format!("set {} to enable", self.key_env),
-            )];
+        let env_value = self
+            .key_env
+            .as_deref()
+            .and_then(|v| providers::env_opt(&[v]));
+        let Some((key, source)) =
+            resolve_key(env_value, self.key_env.as_deref(), self.api_key.clone())
+        else {
+            let detail = match &self.key_env {
+                Some(v) => {
+                    format!("set {v} (or re-run `inference-usage add` to store the key) to enable")
+                }
+                None => "no API key configured — re-run `inference-usage add`".to_string(),
+            };
+            return vec![Row::note(p, "status", detail)];
         };
         match providers::http_status(&self.check_url, Some(&key), &[]).await {
             Ok(status) if (200..300).contains(&status) => vec![
@@ -130,7 +233,10 @@ impl CustomProvider {
                     p,
                     "api key",
                     "valid",
-                    format!("authenticated against {}", self.check_url),
+                    format!(
+                        "authenticated against {} (key from {source})",
+                        self.check_url
+                    ),
                 ),
                 Row::note(
                     p,
@@ -156,6 +262,22 @@ impl CustomProvider {
     }
 }
 
+/// Which key to use for the request: the environment variable wins over the
+/// key stored in the config file. Returns the key and a human-readable source.
+fn resolve_key(
+    env_value: Option<String>,
+    key_env: Option<&str>,
+    stored: Option<String>,
+) -> Option<(String, String)> {
+    if let Some(k) = env_value {
+        let source = key_env
+            .map(|v| format!("${v}"))
+            .unwrap_or_else(|| "env".into());
+        return Some((k, source));
+    }
+    stored.map(|k| (k, "providers.toml".to_string()))
+}
+
 // ────────── wizard ──────────
 
 #[derive(Debug, Default)]
@@ -173,40 +295,116 @@ pub async fn run_add(args: AddArgs) -> i32 {
         || args.key_env.is_some()
         || args.check_url.is_some();
 
-    let provider = match collect(args, non_interactive) {
-        Ok(p) => p,
+    let outcome = match collect(args, non_interactive) {
+        Ok(o) => o,
         Err(msg) => {
             eprintln!("error: {msg}");
             return 1;
         }
     };
 
-    match save(&provider) {
-        Ok(path) => {
-            println!(
-                "\nSaved custom provider `{}` to {}\n",
-                provider.name,
-                path.display()
-            );
-            if std::env::var_os(&provider.key_env).is_some() {
-                println!("{} is set in the environment ✓", provider.key_env);
-            } else {
+    match outcome {
+        AddOutcome::Builtin { id, creds } => match save_credentials(&creds) {
+            Ok(path) => {
                 println!(
-                    "{} is not set yet — add it to your environment or .env, e.g.:\n  {0}=sk-...",
-                    provider.key_env
+                    "\nSaved {} credential(s) for built-in `{id}` to {} (permissions 600) ✓",
+                    creds.len(),
+                    path.display()
                 );
+                println!("The built-in provider will use them as a fallback when the env vars are not set.");
+                println!("\nCheck it with: inference-usage --only {id}");
+                0
             }
-            println!("\nCheck it with: inference-usage --only {}", provider.name);
-            0
-        }
-        Err(e) => {
-            eprintln!("error: {e}");
-            1
-        }
+            Err(e) => {
+                eprintln!("error: {e}");
+                1
+            }
+        },
+        AddOutcome::Custom(provider) => match save(&provider) {
+            Ok(path) => builtin_save_report(&provider, &path),
+            Err(e) => {
+                eprintln!("error: {e}");
+                1
+            }
+        },
     }
 }
 
-fn collect(args: AddArgs, non_interactive: bool) -> Result<CustomProvider, String> {
+fn builtin_save_report(provider: &CustomProvider, path: &std::path::Path) -> i32 {
+    {
+        println!(
+            "\nSaved custom provider `{}` to {}\n",
+            provider.name,
+            path.display()
+        );
+        match &provider.api_key {
+            Some(_) => {
+                println!("API key stored in the config file (permissions 600) ✓");
+                if let Some(var) = &provider.key_env {
+                    if std::env::var_os(var).is_some() {
+                        println!(
+                            "note: ${var} is also set and takes precedence over the stored key"
+                        );
+                    }
+                }
+            }
+            None => {
+                let var = provider.key_env.as_deref().unwrap_or("???");
+                if std::env::var_os(var).is_some() {
+                    println!("{var} is set in the environment ✓");
+                } else {
+                    println!(
+                            "{var} is not set yet — add it to your environment or .env, e.g.:\n  {var}=sk-..."
+                        );
+                }
+            }
+        }
+        println!("\nCheck it with: inference-usage --only {}", provider.name);
+        0
+    }
+}
+
+/// Interactive flow for a built-in provider: stores its credentials in the
+/// config's [credentials] table instead of creating a custom entry.
+fn builtin_credentials_flow(
+    name: &str,
+    input: &mut dyn FnMut(&str) -> Result<String, String>,
+) -> Result<AddOutcome, String> {
+    println!("`{name}` is a built-in provider — this stores its credentials in the config file (chmod 600) so you don't need env vars.\n");
+    let Some(vars) = builtin_credential_vars(name) else {
+        return Err(format!("`{name}` is not a built-in provider"));
+    };
+    let mut creds = Vec::new();
+    for var in vars {
+        match read_secret(&format!("{var} (hidden input, empty to skip): "), input)? {
+            Some(v) => creds.push(((*var).to_string(), v)),
+            None => println!("  skipped {var}"),
+        }
+    }
+    if creds.is_empty() {
+        return Err("no credentials entered — nothing stored".to_string());
+    }
+    println!(
+        "\nAbout to save {} credential(s) for `{name}`:",
+        creds.len()
+    );
+    for (k, _) in &creds {
+        println!("  {k}");
+    }
+    let confirm = input("Save? [Y/n] ")?;
+    if !confirm.is_empty()
+        && !confirm.eq_ignore_ascii_case("y")
+        && !confirm.eq_ignore_ascii_case("yes")
+    {
+        return Err("aborted".to_string());
+    }
+    Ok(AddOutcome::Builtin {
+        id: name.to_string(),
+        creds,
+    })
+}
+
+fn collect(args: AddArgs, non_interactive: bool) -> Result<AddOutcome, String> {
     if non_interactive {
         let name = args
             .name
@@ -218,6 +416,11 @@ fn collect(args: AddArgs, non_interactive: bool) -> Result<CustomProvider, Strin
             .check_url
             .ok_or("--check-url is required in non-interactive mode")?;
         let name = normalize_name(&name)?;
+        if builtin_credential_vars(&name).is_some() {
+            return Err(format!(
+                "`{name}` is a built-in provider — run `inference-usage add` interactively to store its credentials, or set the corresponding env var"
+            ));
+        }
         let key_env = normalize_env_var(&key_env)?;
         let check_url = validate_url(&check_url)?;
         let label = args
@@ -226,16 +429,16 @@ fn collect(args: AddArgs, non_interactive: bool) -> Result<CustomProvider, Strin
             .filter(|l| !l.is_empty());
         let label = label.unwrap_or_else(|| default_label(&name));
         check_collisions(&name, args.force)?;
-        return Ok(CustomProvider {
+        return Ok(AddOutcome::Custom(CustomProvider {
             name,
             label,
-            key_env,
+            key_env: Some(key_env),
+            api_key: None,
             check_url,
-        });
+        }));
     }
 
-    println!("== Add a new provider ==\n");
-    println!("Custom providers are health-check only: one authenticated GET request\nto verify your API key. Usage/billing metrics stay hardcoded per provider.\n");
+    println!("== Add a provider ==\n");
 
     let stdin = std::io::stdin();
     let mut lines = stdin.lock().lines();
@@ -249,13 +452,19 @@ fn collect(args: AddArgs, non_interactive: bool) -> Result<CustomProvider, Strin
         }
     };
 
+    match choose_provider(&mut input)? {
+        ProviderChoice::Builtin(id) => return builtin_credentials_flow(id, &mut input),
+        ProviderChoice::Custom => {}
+    }
+
     let name = loop {
-        let raw = input("Provider id (lowercase, e.g. groq): ")?;
+        let raw = input("Provider id (e.g. groq): ")?;
         match normalize_name(&raw) {
             Ok(n) => break n,
             Err(e) => println!("  ! {e}"),
         }
     };
+
     if load().iter().any(|p| p.name == name) {
         let answer = input(&format!(
             "`{name}` already exists in the config. Overwrite? [y/N] "
@@ -273,12 +482,33 @@ fn collect(args: AddArgs, non_interactive: bool) -> Result<CustomProvider, Strin
         label_raw
     };
 
-    let key_env = loop {
-        let raw = input("Env var holding the API key (e.g. GROQ_API_KEY): ")?;
-        match normalize_env_var(&raw) {
-            Ok(v) => break v,
-            Err(e) => println!("  ! {e}"),
+    let prompt_env_var = |input: &mut dyn FnMut(&str) -> Result<String, String>| {
+        Ok::<String, String>(loop {
+            let raw = input("Env var holding the API key (e.g. GROQ_API_KEY) — or just press Enter to set one up later: ")?;
+            if raw.trim().is_empty() {
+                // defer: no key yet; user can set the env var later
+                break String::new();
+            }
+            match normalize_env_var(&raw) {
+                Ok(v) => break v,
+                Err(e) => println!("  ! {e}"),
+            }
+        })
+    };
+
+    let api_key = read_secret(
+        "API key (input hidden; leave empty to use an env var): ",
+        &mut input,
+    )?;
+    let key_env = if api_key.is_none() {
+        let v = prompt_env_var(&mut input)?;
+        if v.is_empty() {
+            None
+        } else {
+            Some(v)
         }
+    } else {
+        None
     };
 
     let check_url = loop {
@@ -293,7 +523,11 @@ fn collect(args: AddArgs, non_interactive: bool) -> Result<CustomProvider, Strin
     println!("\nAbout to save:");
     println!("  name:      {name}");
     println!("  label:     {label}");
-    println!("  key_env:   {key_env}");
+    match (&key_env, &api_key) {
+        (Some(v), _) => println!("  key:       from env var ${v}"),
+        (None, Some(_)) => println!("  key:       stored in providers.toml (chmod 600)"),
+        (None, None) => println!("  key:       none yet (set later via env var)"),
+    }
     println!("  check_url: {check_url}");
     let confirm = input("Save? [Y/n] ")?;
     if !confirm.is_empty()
@@ -303,12 +537,116 @@ fn collect(args: AddArgs, non_interactive: bool) -> Result<CustomProvider, Strin
         return Err("aborted".to_string());
     }
 
-    Ok(CustomProvider {
+    Ok(AddOutcome::Custom(CustomProvider {
         name,
         label,
         key_env,
+        api_key,
         check_url,
-    })
+    }))
+}
+
+enum ProviderChoice {
+    Builtin(&'static str),
+    Custom,
+}
+
+const CUSTOM_LABEL: &str = "Custom provider (any other API)";
+
+fn builtin_label(id: &str) -> &'static str {
+    match id {
+        "openrouter" => "OpenRouter — credits, key limits, usage",
+        "ollama" => "Ollama Cloud — balance and 30-day usage",
+        "opencode-go" => "OpenCode Go — subscription window usage",
+        "opencode-zen" => "OpenCode Zen — prepaid balance",
+        "cerebras" => "Cerebras — key check only (no usage API)",
+        _ => "built-in provider",
+    }
+}
+
+fn builtin_configured(id: &str) -> bool {
+    builtin_credential_vars(id)
+        .map(|vars| {
+            vars.iter().any(|v| std::env::var_os(v).is_some()) || stored_credential(vars).is_some()
+        })
+        .unwrap_or(false)
+}
+
+fn configured_marker(id: &str) -> &'static str {
+    if builtin_configured(id) {
+        "  ✓ configured"
+    } else {
+        ""
+    }
+}
+
+/// Show the provider picker: arrow-key select on a terminal, numbered list
+/// on piped stdin.
+fn choose_provider(
+    input: &mut dyn FnMut(&str) -> Result<String, String>,
+) -> Result<ProviderChoice, String> {
+    let labels: Vec<String> = BUILTIN_NAMES
+        .iter()
+        .map(|id| format!("{}{}", builtin_label(id), configured_marker(id)))
+        .chain(std::iter::once(CUSTOM_LABEL.to_string()))
+        .collect();
+
+    let index = if std::io::stdin().is_terminal() {
+        dialoguer::Select::new()
+            .with_prompt("Which provider do you want to add?")
+            .items(&labels)
+            .default(0)
+            .interact_opt()
+            .map_err(|e| format!("selection failed: {e}"))?
+            .ok_or_else(|| "aborted".to_string())?
+    } else {
+        for (i, label) in labels.iter().enumerate() {
+            println!("  {}) {}", i + 1, label);
+        }
+        let raw = input("Choose a number or provider id: ")?
+            .trim()
+            .to_lowercase();
+        match raw.parse::<usize>() {
+            Ok(n) if n >= 1 && n <= labels.len() => n - 1,
+            _ => {
+                if let Some(id) = BUILTIN_NAMES.iter().find(|id| ***id == raw) {
+                    return Ok(ProviderChoice::Builtin(id));
+                }
+                if raw == "custom" || raw == "other" {
+                    return Ok(ProviderChoice::Custom);
+                }
+                return Err(format!("unrecognized choice `{raw}`"));
+            }
+        }
+    };
+
+    if index < BUILTIN_NAMES.len() {
+        Ok(ProviderChoice::Builtin(BUILTIN_NAMES[index]))
+    } else {
+        Ok(ProviderChoice::Custom)
+    }
+}
+
+/// Read a secret: hidden input on a terminal (rpassword), a plain line otherwise.
+fn read_secret(
+    prompt: &str,
+    input: &mut dyn FnMut(&str) -> Result<String, String>,
+) -> Result<Option<String>, String> {
+    if std::io::stdin().is_terminal() {
+        let secret = rpassword::prompt_password(prompt)
+            .map_err(|e| format!("failed to read input: {e}"))?
+            .trim()
+            .to_string();
+        Ok(if secret.is_empty() {
+            None
+        } else {
+            Some(secret)
+        })
+    } else {
+        let raw = input(prompt)?;
+        let raw = raw.trim().to_string();
+        Ok(if raw.is_empty() { None } else { Some(raw) })
+    }
 }
 
 fn default_label(name: &str) -> String {
@@ -327,8 +665,9 @@ fn normalize_name(raw: &str) -> Result<String, String> {
     if name.len() > 32 {
         return Err("name must be at most 32 characters".into());
     }
-    let mut chars = name.chars();
-    let first = chars.next().unwrap();
+    let Some(first) = name.chars().next() else {
+        return Err("name cannot be empty".into());
+    };
     if !first.is_ascii_lowercase() && !first.is_ascii_digit() {
         return Err("name must start with a lowercase letter or digit".into());
     }
@@ -339,9 +678,8 @@ fn normalize_name(raw: &str) -> Result<String, String> {
         return Err("name may only contain lowercase letters, digits and dashes".into());
     }
     if BUILTIN_NAMES.contains(&name.as_str()) {
-        return Err(format!(
-            "`{name}` is a built-in provider id; choose another"
-        ));
+        // built-in ids are valid input: the wizard offers to store their credentials
+        return Ok(name);
     }
     Ok(name)
 }
@@ -398,7 +736,7 @@ mod tests {
         assert!(normalize_name("-bad").is_err());
         assert!(normalize_name("has space").is_err());
         assert!(normalize_name("under_score").is_err());
-        assert!(normalize_name("cerebras").is_err());
+        assert!(normalize_name("cerebras").is_ok()); // built-ins are handled by the wizard
     }
 
     #[test]
@@ -418,23 +756,112 @@ mod tests {
 
     #[test]
     fn config_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("inference-usage-test-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("providers.toml");
         let provider = CustomProvider {
             name: "groq".into(),
             label: "Groq".into(),
-            key_env: "GROQ_API_KEY".into(),
+            key_env: Some("GROQ_API_KEY".into()),
+            api_key: None,
             check_url: "https://api.groq.com/openai/v1/models".into(),
         };
-        // save() uses config_path(); exercise the (de)serialization logic directly instead.
         let file = ProvidersFile {
+            credentials: Default::default(),
+            providers: vec![provider.clone()],
+        };
+        let serialized = toml::to_string_pretty(&file).unwrap();
+        assert!(
+            !serialized.contains("api_key"),
+            "absent key must not be serialized"
+        );
+        let parsed: ProvidersFile = toml::from_str(&serialized).unwrap();
+        assert_eq!(parsed.providers, vec![provider]);
+    }
+
+    #[test]
+    fn config_roundtrip_with_stored_key() {
+        let provider = CustomProvider {
+            name: "openrouter".into(),
+            label: "OpenRouter".into(),
+            key_env: None,
+            api_key: Some("sk-or-test-123".into()),
+            check_url: "https://openrouter.ai/api/v1/auth/key".into(),
+        };
+        let file = ProvidersFile {
+            credentials: Default::default(),
             providers: vec![provider.clone()],
         };
         let serialized = toml::to_string_pretty(&file).unwrap();
         let parsed: ProvidersFile = toml::from_str(&serialized).unwrap();
         assert_eq!(parsed.providers, vec![provider]);
+    }
+
+    #[test]
+    fn config_without_key_fields_still_parses() {
+        // Entries written by earlier versions had only key_env and no api_key.
+        let legacy = "[[provider]]\nname = \"groq\"\nlabel = \"Groq\"\nkey_env = \"GROQ_API_KEY\"\ncheck_url = \"https://api.groq.com/openai/v1/models\"\n";
+        let parsed: ProvidersFile = toml::from_str(legacy).unwrap();
+        assert_eq!(parsed.providers[0].key_env.as_deref(), Some("GROQ_API_KEY"));
+        assert_eq!(parsed.providers[0].api_key, None);
+    }
+
+    #[test]
+    fn credentials_roundtrip() {
+        let toml_str = "[credentials]\nOPENROUTER_API_KEY = \"sk-or-test\"\n\n[[provider]]\nname = \"groq\"\nlabel = \"Groq\"\nkey_env = \"GROQ_API_KEY\"\ncheck_url = \"https://api.groq.com/openai/v1/models\"\n";
+        let parsed: ProvidersFile = toml::from_str(toml_str).unwrap();
+        assert_eq!(
+            parsed
+                .credentials
+                .get("OPENROUTER_API_KEY")
+                .map(String::as_str),
+            Some("sk-or-test")
+        );
+        assert_eq!(parsed.providers.len(), 1);
+        let serialized = toml::to_string_pretty(&parsed).unwrap();
+        let reparsed: ProvidersFile = toml::from_str(&serialized).unwrap();
+        assert_eq!(reparsed.credentials, parsed.credentials);
+        assert_eq!(reparsed.providers, parsed.providers);
+    }
+
+    #[test]
+    fn stored_credential_lookup() {
+        let dir =
+            std::env::temp_dir().join(format!("inference-usage-cred-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("providers.toml");
+        fs::write(
+            &path,
+            "[credentials]\nOPENROUTER_API_KEY = \"sk-stored\"\nOPENCODE_API_KEY = \"oc-stored\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            stored_credential_in(&path, &["OPENROUTER_API_KEY"]).as_deref(),
+            Some("sk-stored")
+        );
+        // order of names respected
+        assert_eq!(
+            stored_credential_in(&path, &["NOPE", "OPENCODE_API_KEY"]).as_deref(),
+            Some("oc-stored")
+        );
+        // missing file / missing key
+        assert_eq!(
+            stored_credential_in(&dir.join("missing.toml"), &["X"]),
+            None
+        );
         let _ = fs::remove_dir_all(&dir);
-        let _ = path;
+    }
+
+    #[test]
+    fn resolve_key_precedence() {
+        let stored = Some("stored-key".to_string());
+        // env wins over stored key
+        let (k, src) = resolve_key(Some("env-key".into()), Some("MY_VAR"), stored.clone()).unwrap();
+        assert_eq!(k, "env-key");
+        assert_eq!(src, "$MY_VAR");
+        // stored key used when env is missing
+        let (k, src) = resolve_key(None, Some("MY_VAR"), stored).unwrap();
+        assert_eq!(k, "stored-key");
+        assert_eq!(src, "providers.toml");
+        // nothing configured
+        assert!(resolve_key(None, Some("MY_VAR"), None).is_none());
+        assert!(resolve_key(None, None, None).is_none());
     }
 }
